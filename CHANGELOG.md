@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/agent-of-empires/plugin-linear/compare/v0.3.0...v0.4.0) (2026-11-29)
+
+
+### Features
+
+* **linear:** contribute assigned up-next suggestions ([#16](https://github.com/agent-of-empires/plugin-linear/issues/16)) ([a712036](https://github.com/agent-of-empires/plugin-linear/commit/a712036deab63621f278d77aa7a2568472754787))
+
 ## [0.3.0](https://github.com/agent-of-empires/plugin-linear/compare/v0.2.0...v0.3.0) (2026-11-28)
 
 
