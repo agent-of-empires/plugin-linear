@@ -92,6 +92,7 @@ class Runtime:
         self.suggestion_outcome: dict[str, Any] | None = None
         self.suggestion_coverage_resync = False
         self.published_coverage: frozenset[str] | None = None
+        self.discarded_coverage: frozenset[str] | None = None
 
     def send(self, message: dict[str, Any]) -> None:
         with self.lock:
@@ -153,7 +154,11 @@ class Runtime:
             ignore_submodules=self.ignore_submodules,
             use_pull_requests=self.use_pull_requests,
         )
-        if self.published_coverage is not None and self._coverage() != self.published_coverage:
+        coverage = self._coverage()
+        if self.published_coverage is not None and coverage not in {
+            self.published_coverage,
+            self.discarded_coverage,
+        }:
             # The queue was built for a different set of sessions, so leaving it in place would
             # keep suggesting work that now has a session, or hide work whose session ended.
             self.suggestion_refresh_due = True
@@ -208,10 +213,22 @@ class Runtime:
             return False
         return sorted(str(session.get("id")) for session in active) != discovered
 
+    def _discard_covered_snapshot(self) -> None:
+        """Keep the last-good queue for now: retry once, then wait for the next interval.
+
+        A snapshot the host's sessions have already outrun can be dropped again for the same
+        coverage, so re-paging Linear immediately every time would spin.
+        """
+        coverage = self._coverage()
+        self.refresh_due = True
+        self.suggestion_refresh_due = coverage != self.discarded_coverage
+        self.discarded_coverage = coverage
+
     def _publish_suggestion_items(self, items: list[dict[str, Any]]) -> None:
         try:
             self._publish_suggestions(items)
             self.published_coverage = self._coverage()
+            self.discarded_coverage = None
         except (LinearError, ValueError, TypeError) as exc:
             self._suggestion_error(str(exc))
         except Exception:  # noqa: BLE001  a rejected snapshot must not block session refresh.
@@ -294,14 +311,13 @@ class Runtime:
                 # A session started or vanished while this query was paging, and the snapshot
                 # may never learn about it, so rebuild both instead of publishing the queue.
                 self.suggestion_coverage_resync = False
-                self.refresh_due = True
-                self.suggestion_refresh_due = True
+                self._discard_covered_snapshot()
                 return
             if outcome.get("covered") != self._coverage():
                 # A session started or vanished while this query was paging, so its session
                 # coverage is superseded: keep the last-good queue and refetch instead of
                 # publishing a snapshot that hides work or repeats a session.
-                self.suggestion_refresh_due = True
+                self._discard_covered_snapshot()
                 return
             self._publish_suggestion_items(items)
             return

@@ -401,6 +401,24 @@ def test_session_change_after_publication_marks_the_queue_for_republish(monkeypa
     assert runtime.suggestion_refresh_due is True
 
 
+def test_repeated_coverage_discards_wait_for_the_interval_after_one_retry() -> None:
+    """Re-paging Linear for the same superseded coverage on every pass would spin."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {"sessions": [{"session_id": "s1", "issues": []}]}
+
+    runtime._discard_covered_snapshot()
+
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+
+    runtime.refresh_due = False
+    runtime.suggestion_refresh_due = False
+    runtime._discard_covered_snapshot()
+
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is False
+
+
 def test_unchanged_session_coverage_does_not_require_a_republish(monkeypatch) -> None:
     runtime = Runtime(stdout=io.StringIO())
     runtime.published_coverage = frozenset({"ENG-1"})
