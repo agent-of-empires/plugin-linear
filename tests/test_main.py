@@ -278,7 +278,7 @@ def test_refresh_requested_while_suggestions_are_running_reruns_without_waiting_
     runtime = Runtime(stdout=io.StringIO())
     started = threading.Event()
     monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "_discover_suggestions", lambda _settings: started.set())
+    monkeypatch.setattr(runtime, "_discover_suggestions", lambda *_args: started.set())
     monkeypatch.setattr(runtime, "_publish_suggestion_items", lambda _items: None)
     runtime.next_suggestion_refresh = float("inf")
 
@@ -310,7 +310,7 @@ def test_discovery_started_before_a_scope_change_does_not_replace_the_queue(monk
     monkeypatch.setattr(
         worker.suggestion_data,
         "build_suggestions",
-        lambda settings: [{"id": settings["suggestion_up_next_states"]}],
+        lambda settings, **_kwargs: [{"id": settings["suggestion_up_next_states"]}],
     )
     published: list[list[dict[str, object]]] = []
     monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
@@ -395,7 +395,7 @@ def test_host_rejection_reports_error_without_publishing_an_empty_replacement(mo
     runtime = Runtime(stdout=output)
     monkeypatch.setattr(worker, "_ids", itertools.count(100))
     runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
-    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda _: [{"id": "one"}])
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "one"}])
     runtime._start_suggestion_refresh()
     outcome = runtime.inbox.get(timeout=5)
     # The host rejects suggestions.set, which must not be replaced by an empty queue.
@@ -428,7 +428,7 @@ def test_suggestions_failure_notifies_without_empty_snapshot(monkeypatch) -> Non
     runtime = Runtime(stdout=output)
     runtime.snapshot = {"sentinel": "keep"}
 
-    def fail(_settings):
+    def fail(_settings, **_kwargs):
         raise worker.LinearError("Linear unavailable")
 
     monkeypatch.setattr(
@@ -515,8 +515,14 @@ def test_unexpected_suggestion_failure_preserves_queue_and_refreshes_session_sur
     monkeypatch.setenv("LINEAR_API_KEY", "test-token")
 
     def respond(request):
-        if "SuggestionViewer" in json.loads(request.content)["query"]:
+        query = json.loads(request.content)["query"]
+        if "SuggestionViewer" in query:
             return httpx.Response(200, json={"data": {"viewer": {"id": "viewer-1"}}})
+        if "SuggestedLeadProjects" in query:
+            return httpx.Response(
+                200,
+                json={"data": {"projects": {"nodes": [], "pageInfo": {"hasNextPage": False}}}},
+            )
         return httpx.Response(
             200,
             json={

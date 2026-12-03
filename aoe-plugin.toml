@@ -3,7 +3,7 @@ name = "Linear"
 version = "0.4.0"
 api_version = 27
 aoe_version = ">=1.27.0, <2.0.0"
-description = "Linear issue status and assigned-issue suggestions for Agent of Empires sessions, resolving issues from branches, commits, and pull requests."
+description = "Linear issue status and work-queue suggestions for Agent of Empires sessions, resolving issues from branches, commits, and pull requests."
 icon = "circle-dot"
 icon_asset = "assets/linear-icon.png"
 capabilities = ["runtime.worker", "net", "session.read", "process.spawn", "fs.read", "browser_open"]
@@ -79,9 +79,9 @@ advanced = true
 [[settings]]
 key = "suggestion_up_next_states"
 label = "Linear suggestion workflow states"
-description = "Comma-separated exact Linear workflow state names that qualify; defaults to Up Next."
+description = "Comma-separated exact Linear workflow state names that qualify, such as Triage, Todo, In Progress, and Testing."
 type = "string"
-default = "Up Next"
+default = "Triage, Todo, Up Next, In Progress, Testing"
 
 [[settings]]
 key = "suggestion_team_scope"
@@ -97,12 +97,19 @@ description = "Optional comma-separated exact Linear project names or IDs; empty
 type = "string"
 default = ""
 
+[[settings]]
+key = "suggestion_project_statuses"
+label = "Linear suggestion project statuses"
+description = "Comma-separated Linear project status names or lifecycle types whose projects you lead qualify; defaults to Planned."
+type = "string"
+default = "Planned"
+
 [suggestions]
 
 [[suggestions.sources]]
 criterion = "assigned_up_next"
-label = "Assigned issues up next"
-description = "Your assigned Linear issues in the configured workflow states."
+label = "Your Linear work queue"
+description = "Issues assigned to you in the configured workflow states, in-progress issues with no session, and projects you lead in the configured project statuses."
 variables = ["identifier", "title", "url", "team", "project"]
 
 [[ui]]

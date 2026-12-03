@@ -47,6 +47,16 @@ def _error(msg_id: Any, kind: str, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32000, "message": message, "data": {"kind": kind}}}
 
 
+def _session_identifiers(snapshot: dict[str, Any]) -> set[str]:
+    """Issues that an active session already covers, so the queue does not repeat them."""
+    return {
+        issue["identifier"]
+        for session in snapshot.get("sessions", [])
+        for issue in session.get("issues", [])
+        if isinstance(issue, dict) and isinstance(issue.get("identifier"), str)
+    }
+
+
 def _path(params: dict[str, Any]) -> str:
     args = params.get("args") or {}
     return args.get("path") or params.get("cwd") or "."
@@ -204,7 +214,7 @@ class Runtime:
             self.suggestions_in_flight = True
             threading.Thread(
                 target=self._discover_suggestions,
-                args=(settings,),
+                args=(settings, _session_identifiers(self.snapshot)),
                 name="linear-suggestions",
                 daemon=True,
             ).start()
@@ -216,10 +226,12 @@ class Runtime:
             sys.stderr.write("Linear suggestion refresh failed unexpectedly.\n")
             self._suggestion_error("Linear suggestion refresh failed unexpectedly.")
 
-    def _discover_suggestions(self, settings: dict[str, Any]) -> None:
+    def _discover_suggestions(self, settings: dict[str, Any], covered: set[str]) -> None:
         """Run the paging requests off the loop thread and hand the outcome back."""
         try:
-            outcome: dict[str, Any] = {"items": suggestion_data.build_suggestions(settings)}
+            outcome: dict[str, Any] = {
+                "items": suggestion_data.build_suggestions(settings, session_identifiers=covered)
+            }
         except (LinearError, ValueError, TypeError) as exc:
             outcome = {"message": str(exc)}
         except Exception:  # noqa: BLE001  one discovery crash must not end the worker.
@@ -375,6 +387,7 @@ class Runtime:
             "suggestion_up_next_states",
             "suggestion_team_scope",
             "suggestion_project_scope",
+            "suggestion_project_statuses",
         ):
             result = self.call_host("config.get", {"key": key})
             value = result.get("value") if isinstance(result, dict) else None
