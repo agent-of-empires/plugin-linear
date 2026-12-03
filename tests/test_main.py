@@ -333,6 +333,7 @@ def test_discovery_whose_session_coverage_changed_does_not_replace_the_queue(mon
     monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "one"}])
     published: list[list[dict[str, object]]] = []
     monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+    monkeypatch.setattr(runtime, "sessions", list)
     runtime._start_suggestion_refresh()
     stale = runtime.inbox.get(timeout=5)
 
@@ -345,6 +346,27 @@ def test_discovery_whose_session_coverage_changed_does_not_replace_the_queue(mon
     assert runtime.suggestion_refresh_due is True
 
 
+def test_session_changed_while_paging_rebuilds_instead_of_publishing(monkeypatch) -> None:
+    """The snapshot cannot notice a session that appeared mid-discovery when polling is off."""
+    runtime = Runtime(stdout=io.StringIO())
+    monkeypatch.setattr(worker, "_ids", itertools.count(100))
+    runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "one"}])
+    published: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+    monkeypatch.setattr(runtime, "sessions", list)
+    runtime._start_suggestion_refresh()
+    outcome = runtime.inbox.get(timeout=5)
+
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s9"}])
+    runtime.handle(outcome)
+    runtime._flush_suggestions()
+
+    assert published == []
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+
+
 def test_snapshot_matching_current_session_coverage_is_published(monkeypatch) -> None:
     runtime = Runtime(stdout=io.StringIO())
     monkeypatch.setattr(worker, "_ids", itertools.count(100))
@@ -353,6 +375,7 @@ def test_snapshot_matching_current_session_coverage_is_published(monkeypatch) ->
     monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "two"}])
     published: list[list[dict[str, object]]] = []
     monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1"}])
     runtime._start_suggestion_refresh()
     fresh = runtime.inbox.get(timeout=5)
 
@@ -500,6 +523,7 @@ def test_host_rejection_reports_error_without_publishing_an_empty_replacement(mo
     monkeypatch.setattr(worker, "_ids", itertools.count(100))
     runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
     monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "one"}])
+    monkeypatch.setattr(runtime, "sessions", list)
     runtime._start_suggestion_refresh()
     outcome = runtime.inbox.get(timeout=5)
     # The host rejects suggestions.set, which must not be replaced by an empty queue.

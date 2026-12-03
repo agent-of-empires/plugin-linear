@@ -194,6 +194,20 @@ class Runtime:
     def _coverage(self) -> frozenset[str]:
         return frozenset(_session_identifiers(self.snapshot))
 
+    def _session_ids(self) -> list[str]:
+        return sorted(str(session.get("session_id")) for session in self.snapshot.get("sessions", []))
+
+    def _host_sessions_changed(self, discovered: list[Any]) -> bool:
+        """Whether the host reports different sessions than the snapshot discovery used.
+
+        The snapshot only advances on the refresh interval, so it cannot answer this itself when
+        polling is disabled; an unanswered host request is not evidence of a change.
+        """
+        active = self.sessions()
+        if active is None:
+            return False
+        return sorted(str(session.get("id")) for session in active) != discovered
+
     def _publish_suggestion_items(self, items: list[dict[str, Any]]) -> None:
         try:
             self._publish_suggestions(items)
@@ -224,7 +238,7 @@ class Runtime:
             self.suggestions_in_flight = True
             threading.Thread(
                 target=self._discover_suggestions,
-                args=(settings, _session_identifiers(self.snapshot)),
+                args=(settings, _session_identifiers(self.snapshot), self._session_ids()),
                 name="linear-suggestions",
                 daemon=True,
             ).start()
@@ -236,7 +250,7 @@ class Runtime:
             sys.stderr.write("Linear suggestion refresh failed unexpectedly.\n")
             self._suggestion_error("Linear suggestion refresh failed unexpectedly.")
 
-    def _discover_suggestions(self, settings: dict[str, Any], covered: set[str]) -> None:
+    def _discover_suggestions(self, settings: dict[str, Any], covered: set[str], session_ids: list[str]) -> None:
         """Run the paging requests off the loop thread and hand the outcome back."""
         try:
             outcome: dict[str, Any] = {
@@ -250,6 +264,7 @@ class Runtime:
         # The loop drops this result if the scope or the sessions it was built against changed.
         outcome["settings"] = settings
         outcome["covered"] = covered
+        outcome["sessions"] = session_ids
         self.inbox.put({"method": SUGGESTIONS_DONE, "params": outcome})
 
     def _finish_suggestions(self, params: Any) -> None:
@@ -274,6 +289,14 @@ class Runtime:
             return
         items = outcome.get("items")
         if isinstance(items, list):
+            discovered = outcome.get("sessions")
+            if isinstance(discovered, list) and self._host_sessions_changed(discovered):
+                # A session started or vanished while this query was paging, and the snapshot
+                # may never learn about it, so rebuild both instead of publishing the queue.
+                self.suggestion_coverage_resync = False
+                self.refresh_due = True
+                self.suggestion_refresh_due = True
+                return
             if outcome.get("covered") != self._coverage():
                 # A session started or vanished while this query was paging, so its session
                 # coverage is superseded: keep the last-good queue and refetch instead of
