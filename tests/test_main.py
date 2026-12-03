@@ -363,6 +363,35 @@ def test_snapshot_matching_current_session_coverage_is_published(monkeypatch) ->
     assert runtime.suggestion_refresh_due is False
 
 
+def test_session_change_after_publication_marks_the_queue_for_republish(monkeypatch) -> None:
+    """A published queue built for other sessions must not survive a session list change."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.published_coverage = frozenset({"ENG-1"})
+    snapshot = {
+        "sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-2"}]}],
+        "auth": {"present": True},
+    }
+    monkeypatch.setattr(worker.refresh_data, "build_snapshot", lambda *_args, **_kwargs: snapshot)
+
+    runtime.refresh([{"id": "s1"}])
+
+    assert runtime.suggestion_refresh_due is True
+
+
+def test_unchanged_session_coverage_does_not_require_a_republish(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.published_coverage = frozenset({"ENG-1"})
+    snapshot = {
+        "sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}],
+        "auth": {"present": True},
+    }
+    monkeypatch.setattr(worker.refresh_data, "build_snapshot", lambda *_args, **_kwargs: snapshot)
+
+    runtime.refresh([{"id": "s1"}])
+
+    assert runtime.suggestion_refresh_due is False
+
+
 def test_issue_selection_repaints_cached_pane_without_network() -> None:
     output = io.StringIO()
     runtime = Runtime(stdin=io.StringIO(""), stdout=output)

@@ -91,6 +91,7 @@ class Runtime:
         self.suggestions_ready = False
         self.suggestion_outcome: dict[str, Any] | None = None
         self.suggestion_coverage_resync = False
+        self.published_coverage: frozenset[str] | None = None
 
     def send(self, message: dict[str, Any]) -> None:
         with self.lock:
@@ -152,6 +153,10 @@ class Runtime:
             ignore_submodules=self.ignore_submodules,
             use_pull_requests=self.use_pull_requests,
         )
+        if self.published_coverage is not None and self._coverage() != self.published_coverage:
+            # The queue was built for a different set of sessions, so leaving it in place would
+            # keep suggesting work that now has a session, or hide work whose session ended.
+            self.suggestion_refresh_due = True
         self._push()
         active = {item.get("session_id") for item in self.snapshot.get("sessions", [])}
         self._remove_vanished(active)
@@ -186,9 +191,13 @@ class Runtime:
             }
         )
 
+    def _coverage(self) -> frozenset[str]:
+        return frozenset(_session_identifiers(self.snapshot))
+
     def _publish_suggestion_items(self, items: list[dict[str, Any]]) -> None:
         try:
             self._publish_suggestions(items)
+            self.published_coverage = self._coverage()
         except (LinearError, ValueError, TypeError) as exc:
             self._suggestion_error(str(exc))
         except Exception:  # noqa: BLE001  a rejected snapshot must not block session refresh.
@@ -265,7 +274,7 @@ class Runtime:
             return
         items = outcome.get("items")
         if isinstance(items, list):
-            if outcome.get("covered") != _session_identifiers(self.snapshot):
+            if outcome.get("covered") != self._coverage():
                 # A session started or vanished while this query was paging, so its session
                 # coverage is superseded: keep the last-good queue and refetch instead of
                 # publishing a snapshot that hides work or repeats a session.
