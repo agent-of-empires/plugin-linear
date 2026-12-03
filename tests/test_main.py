@@ -476,7 +476,7 @@ def test_suggestion_discovery_does_not_block_command_replies(monkeypatch) -> Non
     monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
     monkeypatch.setattr(runtime, "_sessions_changed", lambda: False)
 
-    def discover(_settings: dict[str, object]) -> list[object]:
+    def discover(_settings: dict[str, object], **_kwargs: object) -> list[object]:
         release.wait(5)
         return []
 
