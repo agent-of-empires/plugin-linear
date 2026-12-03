@@ -221,7 +221,10 @@ class Runtime:
         """
         coverage = self._coverage()
         self.refresh_due = True
-        self.suggestion_refresh_due = coverage != self.discarded_coverage
+        # Never clear a refresh the host or a settings change already queued; only decline to
+        # re-arm discovery for a coverage this worker has already discarded once.
+        if coverage != self.discarded_coverage:
+            self.suggestion_refresh_due = True
         self.discarded_coverage = coverage
 
     def _publish_suggestion_items(self, items: list[dict[str, Any]]) -> None:

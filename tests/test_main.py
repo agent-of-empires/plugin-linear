@@ -418,6 +418,12 @@ def test_repeated_coverage_discards_wait_for_the_interval_after_one_retry() -> N
     assert runtime.refresh_due is True
     assert runtime.suggestion_refresh_due is False
 
+    # A refresh the host queued itself is not the worker re-arming discovery, so it survives.
+    runtime.suggestion_refresh_due = True
+    runtime._discard_covered_snapshot()
+
+    assert runtime.suggestion_refresh_due is True
+
 
 def test_unchanged_session_coverage_does_not_require_a_republish(monkeypatch) -> None:
     runtime = Runtime(stdout=io.StringIO())
