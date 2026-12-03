@@ -52,7 +52,6 @@ def project(
     name="Mobile relaunch",
     status="Planned",
     lead="viewer-1",
-    team="ENG",
 ):
     return {
         "id": project_id,
@@ -64,7 +63,6 @@ def project(
         "createdAt": "2026-01-01",
         "status": {"id": "status-1", "name": status, "type": "planned"},
         "lead": {"id": lead},
-        "teams": {"nodes": [{"id": "team-1", "key": team, "name": "Engineering"}]},
     }
 
 
@@ -256,12 +254,23 @@ def test_project_status_setting_accepts_names_and_lifecycle_types():
     }
 
 
-def test_lead_project_outside_the_configured_team_scope_is_not_suggested():
-    client = Client([page([])], [project_page([project("project-1"), project("project-2", team="OPS")])])
+def test_team_scope_is_matched_by_the_lead_project_request_not_one_team_page():
+    client = Client([page([])], [project_page([project("project-1")])])
 
-    items = discover_suggestions(client, settings={"suggestion_team_scope": "ENG"})
+    items = discover_suggestions(client, settings={"suggestion_team_scope": "ENG, team-1"})
 
     assert [item["id"] for item in items] == ["project-1"]
+    assert client.calls[2][1]["filter"]["accessibleTeams"] == {
+        "some": {"or": [{"key": {"in": ["ENG", "team-1"]}}, {"id": {"in": ["ENG", "team-1"]}}]}
+    }
+
+
+def test_no_team_scope_leaves_the_lead_project_request_unrestricted():
+    client = Client([page([])], [project_page([project("project-1")])])
+
+    discover_suggestions(client)
+
+    assert "accessibleTeams" not in client.calls[2][1]["filter"]
 
 
 def test_lead_project_filtered_out_by_the_configured_project_scope():

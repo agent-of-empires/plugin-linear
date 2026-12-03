@@ -90,6 +90,7 @@ class Runtime:
         self.suggestion_refresh_pending = False
         self.suggestions_ready = False
         self.suggestion_outcome: dict[str, Any] | None = None
+        self.suggestion_coverage_resync = False
 
     def send(self, message: dict[str, Any]) -> None:
         with self.lock:
@@ -425,6 +426,21 @@ class Runtime:
         finally:
             self.next_refresh = time.monotonic() + self.interval if self.interval else float("inf")
 
+    def _sessions_changed(self) -> bool:
+        """Whether the host reports sessions the snapshot was not built from.
+
+        Suggestion eligibility derives session coverage from that snapshot, which only advances
+        on the refresh interval and never advances when polling is disabled, so a session created
+        or archived since then would otherwise keep stale coverage forever. An unanswered host
+        request is not evidence of a change and leaves the current coverage in place.
+        """
+        active = self.sessions()
+        if active is None:
+            return False
+        current = {session.get("id") for session in active}
+        known = {session.get("session_id") for session in self.snapshot.get("sessions", [])}
+        return current != known
+
     def _work_pending(self) -> bool:
         """Whether work queued outside the loop still has to run before waiting."""
         return self.configure_due or self.refresh_due or self.suggestion_refresh_due or self.suggestions_ready
@@ -438,7 +454,15 @@ class Runtime:
         if self.refresh_due or time.monotonic() >= self.next_refresh:
             self._scheduled_refresh()
         if not self.stopped and (self.suggestion_refresh_due or time.monotonic() >= self.next_suggestion_refresh):
-            self._start_suggestion_refresh()
+            if not self.suggestion_coverage_resync and self._sessions_changed():
+                # Rebuild the snapshot first so coverage is not derived from a session list that
+                # is already out of date; the next pass retries once either way.
+                self.suggestion_coverage_resync = True
+                self.refresh_due = True
+                self.suggestion_refresh_due = True
+            else:
+                self.suggestion_coverage_resync = False
+                self._start_suggestion_refresh()
 
     def run(self) -> None:
         threading.Thread(target=self._read, daemon=True).start()

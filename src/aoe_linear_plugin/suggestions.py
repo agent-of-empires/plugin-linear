@@ -44,7 +44,6 @@ PROJECTS_QUERY = """query SuggestedLeadProjects($after: String, $filter: Project
           id name url description slugId priority createdAt
           status { id name type }
           lead { id }
-          teams { nodes { id key name } }
         }
         pageInfo { hasNextPage endCursor }
       }
@@ -248,6 +247,12 @@ def _project_suggestion(project: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _team_filter(scope: set[str]) -> dict[str, Any]:
+    """Match a project with any associated team in scope, so paging cannot hide a match."""
+    values = sorted(scope)
+    return {"some": {"or": [{"key": {"in": values}}, {"id": {"in": values}}]}}
+
+
 def _project_status_filter(statuses: Iterable[str]) -> dict[str, Any]:
     """Match a configured project status by its workspace name or by its lifecycle type."""
     names = sorted(statuses)
@@ -291,9 +296,12 @@ def _queue_projects(
     *,
     statuses: list[str],
     project_scope: set[str],
-    team_scope: set[str],
 ) -> list[dict[str, Any]]:
-    """Lead projects whose status matches, re-checking what the request filtered on."""
+    """Lead projects whose status matches, re-checking what the request filtered on.
+
+    Team scope is left to the request: a project's team connection is paginated, so checking the
+    first page here could drop a project whose matching team sits beyond it.
+    """
     status_names = set(statuses)
     status_types = {name.lower() for name in status_names if name.lower() in PROJECT_STATUS_TYPES}
     output: list[dict[str, Any]] = []
@@ -310,15 +318,6 @@ def _queue_projects(
         # project suggestion the same way it applies to an issue inside that project.
         if project_scope and not {project.get("name"), project_id} & project_scope:
             continue
-        if team_scope:
-            teams = project.get("teams") or {}
-            nodes = teams.get("nodes") if isinstance(teams, dict) else None
-            members = nodes if isinstance(nodes, list) else []
-            if not any(
-                isinstance(team, dict) and (team.get("key") in team_scope or team.get("id") in team_scope)
-                for team in members
-            ):
-                continue
         suggestion = _project_suggestion(project)
         if suggestion:
             output.append(suggestion)
@@ -368,23 +367,23 @@ def discover_suggestions(
         "issues",
         "assigned-issues",
     )
+    project_filter: dict[str, Any] = {
+        "lead": {"id": {"eq": viewer_id}},
+        "status": _project_status_filter(project_statuses),
+    }
+    if teams:
+        project_filter["accessibleTeams"] = _team_filter(teams)
     lead_projects = _pages(
         client,
         PROJECTS_QUERY,
-        {"filter": {"lead": {"id": {"eq": viewer_id}}, "status": _project_status_filter(project_statuses)}},
+        {"filter": project_filter},
         "projects",
         "lead-projects",
     )
     scoped_issues = (issue for issue in assigned_issues if _scoped(issue, teams, projects))
     candidates = [
         *_queue_issues(scoped_issues, viewer_id, states=states, covered=covered),
-        *_queue_projects(
-            lead_projects,
-            viewer_id,
-            statuses=project_statuses,
-            project_scope=projects,
-            team_scope=teams,
-        ),
+        *_queue_projects(lead_projects, viewer_id, statuses=project_statuses, project_scope=projects),
     ]
     output: list[dict[str, Any]] = []
     seen_ids: set[str] = set()

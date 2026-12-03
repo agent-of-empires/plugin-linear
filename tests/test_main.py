@@ -398,6 +398,7 @@ def test_suggestion_discovery_does_not_block_command_replies(monkeypatch) -> Non
     output = io.StringIO()
     runtime = Runtime(stdout=output)
     monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    monkeypatch.setattr(runtime, "_sessions_changed", lambda: False)
 
     def discover(_settings: dict[str, object]) -> list[object]:
         release.wait(5)
@@ -414,6 +415,42 @@ def test_suggestion_discovery_does_not_block_command_replies(monkeypatch) -> Non
     messages = [json.loads(line) for line in output.getvalue().splitlines()]
     assert messages[-1] == {"jsonrpc": "2.0", "id": 7, "result": {"accepted": True}}
     release.set()
+
+
+def test_changed_sessions_rebuild_the_snapshot_before_suggestion_discovery(monkeypatch) -> None:
+    """Coverage comes from the snapshot, so a session change refreshes it before discovering."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.next_refresh = float("inf")
+    runtime.next_suggestion_refresh = 0.0
+    monkeypatch.setattr(runtime, "_sessions_changed", lambda: True)
+    started: list[bool] = []
+    monkeypatch.setattr(runtime, "_start_suggestion_refresh", lambda: started.append(True))
+
+    runtime._run_due_work()
+
+    assert started == []
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+    assert runtime.suggestion_coverage_resync is True
+
+    # The retry proceeds even when the session set still looks changed, so it cannot spin.
+    runtime.refresh_due = False
+    runtime._run_due_work()
+
+    assert started == [True]
+    assert runtime.suggestion_coverage_resync is False
+
+
+def test_session_change_detection_treats_an_unanswered_host_request_as_unchanged(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {"sessions": [{"session_id": "s1", "issues": []}]}
+
+    monkeypatch.setattr(runtime, "sessions", lambda: None)
+    assert runtime._sessions_changed() is False
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1"}])
+    assert runtime._sessions_changed() is False
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1"}, {"id": "s2"}])
+    assert runtime._sessions_changed() is True
 
 
 def test_disabled_suggestion_source_does_not_query_linear(monkeypatch) -> None:
