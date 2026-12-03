@@ -237,8 +237,9 @@ class Runtime:
         except Exception:  # noqa: BLE001  one discovery crash must not end the worker.
             sys.stderr.write("Linear suggestion refresh failed unexpectedly.\n")
             outcome = {"message": "Linear suggestion refresh failed unexpectedly."}
-        # The loop drops this result if the scope changed while it was paging.
+        # The loop drops this result if the scope or the sessions it was built against changed.
         outcome["settings"] = settings
+        outcome["covered"] = covered
         self.inbox.put({"method": SUGGESTIONS_DONE, "params": outcome})
 
     def _finish_suggestions(self, params: Any) -> None:
@@ -263,6 +264,12 @@ class Runtime:
             return
         items = outcome.get("items")
         if isinstance(items, list):
+            if outcome.get("covered") != _session_identifiers(self.snapshot):
+                # A session started or vanished while this query was paging, so its session
+                # coverage is superseded: keep the last-good queue and refetch instead of
+                # publishing a snapshot that hides work or repeats a session.
+                self.suggestion_refresh_due = True
+                return
             self._publish_suggestion_items(items)
             return
         message = outcome.get("message")

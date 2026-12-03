@@ -51,8 +51,8 @@ def project(
     *,
     name="Mobile relaunch",
     status="Planned",
-    status_type="planned",
     lead="viewer-1",
+    team="ENG",
 ):
     return {
         "id": project_id,
@@ -62,8 +62,9 @@ def project(
         "slugId": f"mobile-relaunch-{project_id}",
         "priority": 2,
         "createdAt": "2026-01-01",
-        "status": {"id": "status-1", "name": status, "type": status_type},
+        "status": {"id": "status-1", "name": status, "type": "planned"},
         "lead": {"id": lead},
+        "teams": {"nodes": [{"id": "team-1", "key": team, "name": "Engineering"}]},
     }
 
 
@@ -219,8 +220,11 @@ def test_projects_you_lead_in_the_configured_statuses_are_suggested():
             project_page(
                 [
                     project("project-1"),
-                    project("project-2", name="Renamed", status="Queued", status_type="planned"),
-                    project("project-3", name="Started", status="In Progress", status_type="started"),
+                    project("project-2", name="Renamed", status="Queued"),
+                    {
+                        **project("project-3", name="Started"),
+                        "status": {"id": "status-2", "name": "In Progress", "type": "started"},
+                    },
                     project("project-4", name="Someone else's", lead="viewer-2"),
                 ]
             )
@@ -250,6 +254,14 @@ def test_project_status_setting_accepts_names_and_lifecycle_types():
     assert client.calls[2][1]["filter"]["status"] == {
         "or": [{"name": {"in": ["Planned", "started"]}}, {"type": {"in": ["planned", "started"]}}]
     }
+
+
+def test_lead_project_outside_the_configured_team_scope_is_not_suggested():
+    client = Client([page([])], [project_page([project("project-1"), project("project-2", team="OPS")])])
+
+    items = discover_suggestions(client, settings={"suggestion_team_scope": "ENG"})
+
+    assert [item["id"] for item in items] == ["project-1"]
 
 
 def test_lead_project_filtered_out_by_the_configured_project_scope():

@@ -325,6 +325,44 @@ def test_discovery_started_before_a_scope_change_does_not_replace_the_queue(monk
     assert runtime.suggestion_refresh_due is True
 
 
+def test_discovery_whose_session_coverage_changed_does_not_replace_the_queue(monkeypatch) -> None:
+    """A snapshot built before a session appeared or vanished is superseded, like a scope change."""
+    runtime = Runtime(stdout=io.StringIO())
+    monkeypatch.setattr(worker, "_ids", itertools.count(100))
+    runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "one"}])
+    published: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+    runtime._start_suggestion_refresh()
+    stale = runtime.inbox.get(timeout=5)
+
+    # A session for an uncovered issue appeared while the query was paging.
+    runtime.snapshot = {"sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}]}
+    runtime.handle(stale)
+    runtime._flush_suggestions()
+
+    assert published == []
+    assert runtime.suggestion_refresh_due is True
+
+
+def test_snapshot_matching_current_session_coverage_is_published(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    monkeypatch.setattr(worker, "_ids", itertools.count(100))
+    runtime.snapshot = {"sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}]}
+    runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "two"}])
+    published: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+    runtime._start_suggestion_refresh()
+    fresh = runtime.inbox.get(timeout=5)
+
+    runtime.handle(fresh)
+    runtime._flush_suggestions()
+
+    assert published == [[{"id": "two"}]]
+    assert runtime.suggestion_refresh_due is False
+
+
 def test_issue_selection_repaints_cached_pane_without_network() -> None:
     output = io.StringIO()
     runtime = Runtime(stdin=io.StringIO(""), stdout=output)

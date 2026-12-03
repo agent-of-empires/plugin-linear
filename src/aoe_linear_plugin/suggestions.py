@@ -44,6 +44,7 @@ PROJECTS_QUERY = """query SuggestedLeadProjects($after: String, $filter: Project
           id name url description slugId priority createdAt
           status { id name type }
           lead { id }
+          teams { nodes { id key name } }
         }
         pageInfo { hasNextPage endCursor }
       }
@@ -289,7 +290,8 @@ def _queue_projects(
     viewer_id: str,
     *,
     statuses: list[str],
-    scope: set[str],
+    project_scope: set[str],
+    team_scope: set[str],
 ) -> list[dict[str, Any]]:
     """Lead projects whose status matches, re-checking what the request filtered on."""
     status_names = set(statuses)
@@ -306,8 +308,17 @@ def _queue_projects(
             continue
         # The project scope names the AoE projects a suggestion can target, so it applies to a
         # project suggestion the same way it applies to an issue inside that project.
-        if scope and not {project.get("name"), project_id} & scope:
+        if project_scope and not {project.get("name"), project_id} & project_scope:
             continue
+        if team_scope:
+            teams = project.get("teams") or {}
+            nodes = teams.get("nodes") if isinstance(teams, dict) else None
+            members = nodes if isinstance(nodes, list) else []
+            if not any(
+                isinstance(team, dict) and (team.get("key") in team_scope or team.get("id") in team_scope)
+                for team in members
+            ):
+                continue
         suggestion = _project_suggestion(project)
         if suggestion:
             output.append(suggestion)
@@ -367,7 +378,13 @@ def discover_suggestions(
     scoped_issues = (issue for issue in assigned_issues if _scoped(issue, teams, projects))
     candidates = [
         *_queue_issues(scoped_issues, viewer_id, states=states, covered=covered),
-        *_queue_projects(lead_projects, viewer_id, statuses=project_statuses, scope=projects),
+        *_queue_projects(
+            lead_projects,
+            viewer_id,
+            statuses=project_statuses,
+            project_scope=projects,
+            team_scope=teams,
+        ),
     ]
     output: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
