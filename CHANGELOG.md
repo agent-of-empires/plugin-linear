@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/agent-of-empires/plugin-linear/compare/v0.4.0...v0.5.0) (2026-12-04)
+
+
+### Features
+
+* **suggestions:** queue assigned work states and lead projects ([#53](https://github.com/agent-of-empires/plugin-linear/issues/53)) ([73d2336](https://github.com/agent-of-empires/plugin-linear/commit/73d2336ccd6a95b7c7f820fdd7ecca1033633ee3))
+
 ## [0.4.0](https://github.com/agent-of-empires/plugin-linear/compare/v0.3.0...v0.4.0) (2026-11-29)
 
 
