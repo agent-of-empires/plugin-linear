@@ -278,7 +278,7 @@ def test_refresh_requested_while_suggestions_are_running_reruns_without_waiting_
     runtime = Runtime(stdout=io.StringIO())
     started = threading.Event()
     monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "_discover_suggestions", lambda _settings: started.set())
+    monkeypatch.setattr(runtime, "_discover_suggestions", lambda *_args: started.set())
     monkeypatch.setattr(runtime, "_publish_suggestion_items", lambda _items: None)
     runtime.next_suggestion_refresh = float("inf")
 
@@ -310,7 +310,7 @@ def test_discovery_started_before_a_scope_change_does_not_replace_the_queue(monk
     monkeypatch.setattr(
         worker.suggestion_data,
         "build_suggestions",
-        lambda settings: [{"id": settings["suggestion_up_next_states"]}],
+        lambda settings, **_kwargs: [{"id": settings["suggestion_up_next_states"]}],
     )
     published: list[list[dict[str, object]]] = []
     monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
@@ -323,6 +323,120 @@ def test_discovery_started_before_a_scope_change_does_not_replace_the_queue(monk
 
     assert published == []
     assert runtime.suggestion_refresh_due is True
+
+
+def test_discovery_whose_session_coverage_changed_does_not_replace_the_queue(monkeypatch) -> None:
+    """A snapshot built before a session appeared or vanished is superseded, like a scope change."""
+    runtime = Runtime(stdout=io.StringIO())
+    monkeypatch.setattr(worker, "_ids", itertools.count(100))
+    runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "one"}])
+    published: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+    monkeypatch.setattr(runtime, "sessions", list)
+    runtime._start_suggestion_refresh()
+    stale = runtime.inbox.get(timeout=5)
+
+    # A session for an uncovered issue appeared while the query was paging.
+    runtime.snapshot = {"sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}]}
+    runtime.handle(stale)
+    runtime._flush_suggestions()
+
+    assert published == []
+    assert runtime.suggestion_refresh_due is True
+
+
+def test_session_changed_while_paging_rebuilds_instead_of_publishing(monkeypatch) -> None:
+    """The snapshot cannot notice a session that appeared mid-discovery when polling is off."""
+    runtime = Runtime(stdout=io.StringIO())
+    monkeypatch.setattr(worker, "_ids", itertools.count(100))
+    runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "one"}])
+    published: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+    monkeypatch.setattr(runtime, "sessions", list)
+    runtime._start_suggestion_refresh()
+    outcome = runtime.inbox.get(timeout=5)
+
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s9"}])
+    runtime.handle(outcome)
+    runtime._flush_suggestions()
+
+    assert published == []
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+
+
+def test_snapshot_matching_current_session_coverage_is_published(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    monkeypatch.setattr(worker, "_ids", itertools.count(100))
+    runtime.snapshot = {"sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}]}
+    runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "two"}])
+    published: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1"}])
+    runtime._start_suggestion_refresh()
+    fresh = runtime.inbox.get(timeout=5)
+
+    runtime.handle(fresh)
+    runtime._flush_suggestions()
+
+    assert published == [[{"id": "two"}]]
+    assert runtime.suggestion_refresh_due is False
+
+
+def test_session_change_after_publication_marks_the_queue_for_republish(monkeypatch) -> None:
+    """A published queue built for other sessions must not survive a session list change."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.published_coverage = frozenset({"ENG-1"})
+    snapshot = {
+        "sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-2"}]}],
+        "auth": {"present": True},
+    }
+    monkeypatch.setattr(worker.refresh_data, "build_snapshot", lambda *_args, **_kwargs: snapshot)
+
+    runtime.refresh([{"id": "s1"}])
+
+    assert runtime.suggestion_refresh_due is True
+
+
+def test_repeated_coverage_discards_wait_for_the_interval_after_one_retry() -> None:
+    """Re-paging Linear for the same superseded coverage on every pass would spin."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {"sessions": [{"session_id": "s1", "issues": []}]}
+
+    runtime._discard_covered_snapshot()
+
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+
+    runtime.refresh_due = False
+    runtime.suggestion_refresh_due = False
+    runtime._discard_covered_snapshot()
+
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is False
+
+    # A refresh the host queued itself is not the worker re-arming discovery, so it survives.
+    runtime.suggestion_refresh_due = True
+    runtime._discard_covered_snapshot()
+
+    assert runtime.suggestion_refresh_due is True
+
+
+def test_unchanged_session_coverage_does_not_require_a_republish(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.published_coverage = frozenset({"ENG-1"})
+    snapshot = {
+        "sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}],
+        "auth": {"present": True},
+    }
+    monkeypatch.setattr(worker.refresh_data, "build_snapshot", lambda *_args, **_kwargs: snapshot)
+
+    runtime.refresh([{"id": "s1"}])
+
+    assert runtime.suggestion_refresh_due is False
 
 
 def test_issue_selection_repaints_cached_pane_without_network() -> None:
@@ -360,8 +474,9 @@ def test_suggestion_discovery_does_not_block_command_replies(monkeypatch) -> Non
     output = io.StringIO()
     runtime = Runtime(stdout=output)
     monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    monkeypatch.setattr(runtime, "_sessions_changed", lambda: False)
 
-    def discover(_settings: dict[str, object]) -> list[object]:
+    def discover(_settings: dict[str, object], **_kwargs: object) -> list[object]:
         release.wait(5)
         return []
 
@@ -376,6 +491,42 @@ def test_suggestion_discovery_does_not_block_command_replies(monkeypatch) -> Non
     messages = [json.loads(line) for line in output.getvalue().splitlines()]
     assert messages[-1] == {"jsonrpc": "2.0", "id": 7, "result": {"accepted": True}}
     release.set()
+
+
+def test_changed_sessions_rebuild_the_snapshot_before_suggestion_discovery(monkeypatch) -> None:
+    """Coverage comes from the snapshot, so a session change refreshes it before discovering."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.next_refresh = float("inf")
+    runtime.next_suggestion_refresh = 0.0
+    monkeypatch.setattr(runtime, "_sessions_changed", lambda: True)
+    started: list[bool] = []
+    monkeypatch.setattr(runtime, "_start_suggestion_refresh", lambda: started.append(True))
+
+    runtime._run_due_work()
+
+    assert started == []
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+    assert runtime.suggestion_coverage_resync is True
+
+    # The retry proceeds even when the session set still looks changed, so it cannot spin.
+    runtime.refresh_due = False
+    runtime._run_due_work()
+
+    assert started == [True]
+    assert runtime.suggestion_coverage_resync is False
+
+
+def test_session_change_detection_treats_an_unanswered_host_request_as_unchanged(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {"sessions": [{"session_id": "s1", "issues": []}]}
+
+    monkeypatch.setattr(runtime, "sessions", lambda: None)
+    assert runtime._sessions_changed() is False
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1"}])
+    assert runtime._sessions_changed() is False
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1"}, {"id": "s2"}])
+    assert runtime._sessions_changed() is True
 
 
 def test_disabled_suggestion_source_does_not_query_linear(monkeypatch) -> None:
@@ -395,7 +546,8 @@ def test_host_rejection_reports_error_without_publishing_an_empty_replacement(mo
     runtime = Runtime(stdout=output)
     monkeypatch.setattr(worker, "_ids", itertools.count(100))
     runtime.inbox.put({"id": 100, "result": {"sources": [{"criterion": "assigned_up_next", "enabled": True}]}})
-    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda _: [{"id": "one"}])
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [{"id": "one"}])
+    monkeypatch.setattr(runtime, "sessions", list)
     runtime._start_suggestion_refresh()
     outcome = runtime.inbox.get(timeout=5)
     # The host rejects suggestions.set, which must not be replaced by an empty queue.
@@ -428,7 +580,7 @@ def test_suggestions_failure_notifies_without_empty_snapshot(monkeypatch) -> Non
     runtime = Runtime(stdout=output)
     runtime.snapshot = {"sentinel": "keep"}
 
-    def fail(_settings):
+    def fail(_settings, **_kwargs):
         raise worker.LinearError("Linear unavailable")
 
     monkeypatch.setattr(
@@ -515,8 +667,14 @@ def test_unexpected_suggestion_failure_preserves_queue_and_refreshes_session_sur
     monkeypatch.setenv("LINEAR_API_KEY", "test-token")
 
     def respond(request):
-        if "SuggestionViewer" in json.loads(request.content)["query"]:
+        query = json.loads(request.content)["query"]
+        if "SuggestionViewer" in query:
             return httpx.Response(200, json={"data": {"viewer": {"id": "viewer-1"}}})
+        if "SuggestedLeadProjects" in query:
+            return httpx.Response(
+                200,
+                json={"data": {"projects": {"nodes": [], "pageInfo": {"hasNextPage": False}}}},
+            )
         return httpx.Response(
             200,
             json={

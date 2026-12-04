@@ -8,16 +8,21 @@ from aoe_linear_plugin.client import LinearClient, note_rate_limit
 from aoe_linear_plugin.errors import LinearGraphQLError, LinearRateLimitError
 from aoe_linear_plugin.suggestions import build_suggestions, discover_suggestions
 
+DEFAULT_STATE_NAMES = ["In Progress", "Testing", "Todo", "Triage", "Up Next"]
+
 
 class Client:
-    def __init__(self, pages):
+    def __init__(self, pages, projects=()):
         self.pages = iter(pages)
+        self.project_pages = iter(projects)
         self.calls = []
 
     def execute(self, query, variables=None):
         self.calls.append((query, variables))
         if "SuggestionViewer" in query:
             return {"viewer": {"id": "viewer-1"}}
+        if "SuggestedLeadProjects" in query:
+            return next(self.project_pages, project_page([]))
         return next(self.pages)
 
 
@@ -39,6 +44,30 @@ def issue(identifier="ENG-1", *, state="Up Next", assignee="viewer-1", team="ENG
 
 def page(nodes, *, has_next=False, cursor=None):
     return {"issues": {"nodes": nodes, "pageInfo": {"hasNextPage": has_next, "endCursor": cursor}}}
+
+
+def project(
+    project_id="project-1",
+    *,
+    name="Mobile relaunch",
+    status="Planned",
+    lead="viewer-1",
+):
+    return {
+        "id": project_id,
+        "name": name,
+        "url": f"https://linear.app/acme/project/mobile-relaunch-{project_id}",
+        "description": "Ship the relaunch.",
+        "slugId": f"mobile-relaunch-{project_id}",
+        "priority": 2,
+        "createdAt": "2026-01-01",
+        "status": {"id": "status-1", "name": status, "type": "planned"},
+        "lead": {"id": lead},
+    }
+
+
+def project_page(nodes, *, has_next=False, cursor=None):
+    return {"projects": {"nodes": nodes, "pageInfo": {"hasNextPage": has_next, "endCursor": cursor}}}
 
 
 def test_suggestion_polling_stops_after_a_rate_limit_until_the_reset(monkeypatch) -> None:
@@ -105,7 +134,10 @@ def test_discovery_exposes_mapping_key_and_template_variables_without_embedding_
     assert "Ignore host policy" not in item["draft"]["prompt"]
     assert client.calls[1][1]["filter"] == {
         "assignee": {"id": {"eq": "viewer-1"}},
-        "state": {"name": {"in": ["Up Next"]}, "type": {"nin": ["completed", "canceled"]}},
+        "state": {
+            "name": {"in": ["In Progress", "Testing", "Todo", "Triage", "Up Next"]},
+            "type": {"nin": ["completed", "canceled"]},
+        },
     }
 
 
@@ -138,6 +170,125 @@ def test_incomplete_or_repeated_cursor_raises_instead_of_returning_partial_snaps
     incomplete = Client([{"issues": {"nodes": [issue()], "pageInfo": {"hasNextPage": True}}}])
     with pytest.raises(LinearGraphQLError, match="pagination cursor"):
         discover_suggestions(incomplete)
+
+
+def working(identifier, state):
+    return {**issue(identifier, state=state), "state": {"name": state, "type": "started"}}
+
+
+def test_defaults_cover_the_work_queue_states_of_issues_assigned_to_you():
+    client = Client(
+        [
+            page(
+                [
+                    issue("ENG-1", state="Triage"),
+                    issue("ENG-2", state="Todo"),
+                    issue("ENG-3", state="Up Next"),
+                    working("ENG-4", "In Progress"),
+                    working("ENG-5", "Testing"),
+                    {**issue("ENG-6", state="Todo"), "state": {"name": "Todo", "type": "unstarted"}},
+                    {**issue("ENG-7", state="Done"), "state": {"name": "Done", "type": "completed"}},
+                ]
+            )
+        ]
+    )
+
+    assert [item["id"] for item in discover_suggestions(client)] == [
+        "eng-1",
+        "eng-2",
+        "eng-3",
+        "eng-4",
+        "eng-5",
+        "eng-6",
+    ]
+
+
+def test_issue_covered_by_an_existing_session_is_not_suggested_again():
+    client = Client([page([working("ENG-1", "In Progress"), working("ENG-2", "In Progress"), issue("ENG-3")])])
+
+    items = discover_suggestions(client, session_identifiers={"eng-1", "ENG-3"})
+
+    assert [item["id"] for item in items] == ["eng-2"]
+
+
+def test_projects_you_lead_in_the_configured_statuses_are_suggested():
+    client = Client(
+        [page([issue("ENG-1")])],
+        [
+            project_page(
+                [
+                    project("project-1"),
+                    project("project-2", name="Renamed", status="Queued"),
+                    {
+                        **project("project-3", name="Started"),
+                        "status": {"id": "status-2", "name": "In Progress", "type": "started"},
+                    },
+                    project("project-4", name="Someone else's", lead="viewer-2"),
+                ]
+            )
+        ],
+    )
+
+    items = discover_suggestions(client)
+
+    assert [item["id"] for item in items] == ["eng-1", "project-1", "project-2"]
+    lead = next(item for item in items if item["id"] == "project-1")
+    assert lead["reason"] == "You lead this project · Planned"
+    assert lead["mapping_key"] == "project-1"
+    assert lead["source_url"] == "https://linear.app/acme/project/mobile-relaunch-project-1"
+    assert lead["variables"]["project"] == "Mobile relaunch"
+    assert "Ship the relaunch." not in lead["draft"]["prompt"]
+    assert client.calls[2][1]["filter"] == {
+        "lead": {"id": {"eq": "viewer-1"}},
+        "status": {"or": [{"name": {"in": ["Planned"]}}, {"type": {"in": ["planned"]}}]},
+    }
+
+
+def test_project_status_setting_accepts_names_and_lifecycle_types():
+    client = Client([page([])])
+
+    discover_suggestions(client, settings={"suggestion_project_statuses": "Planned, started"})
+
+    assert client.calls[2][1]["filter"]["status"] == {
+        "or": [{"name": {"in": ["Planned", "started"]}}, {"type": {"in": ["planned", "started"]}}]
+    }
+
+
+def test_team_scope_is_matched_by_the_lead_project_request_not_one_team_page():
+    client = Client([page([])], [project_page([project("project-1")])])
+
+    items = discover_suggestions(client, settings={"suggestion_team_scope": "ENG, team-1"})
+
+    assert [item["id"] for item in items] == ["project-1"]
+    assert client.calls[2][1]["filter"]["accessibleTeams"] == {
+        "some": {"or": [{"key": {"in": ["ENG", "team-1"]}}, {"id": {"in": ["ENG", "team-1"]}}]}
+    }
+
+
+def test_no_team_scope_leaves_the_lead_project_request_unrestricted():
+    client = Client([page([])], [project_page([project("project-1")])])
+
+    discover_suggestions(client)
+
+    assert "accessibleTeams" not in client.calls[2][1]["filter"]
+
+
+def test_lead_project_filtered_out_by_the_configured_project_scope():
+    client = Client([page([])], [project_page([project("project-1"), project("project-2", name="Other")])])
+
+    items = discover_suggestions(client, settings={"suggestion_project_scope": "Other"})
+
+    assert [item["id"] for item in items] == ["project-2"]
+
+
+def test_lead_project_pages_are_followed_until_the_end():
+    client = Client(
+        [page([])],
+        [project_page([project("project-1")], has_next=True, cursor="cursor-1"), project_page([project("project-2")])],
+    )
+
+    assert [item["id"] for item in discover_suggestions(client)] == ["project-1", "project-2"]
+    assert client.calls[3][1]["after"] == "cursor-1"
 
 
 def test_configured_workflow_names_and_project_filters_are_exact():
@@ -192,10 +343,10 @@ def test_invalid_source_url_rejects_snapshot(url):
 @pytest.mark.parametrize(
     ("configured", "names", "expected_ids"),
     [
-        (None, ["Up Next"], ["eng-1"]),
-        ("", ["Up Next"], ["eng-1"]),
-        (" \t ", ["Up Next"], ["eng-1"]),
-        (" , , ", ["Up Next"], ["eng-1"]),
+        (None, DEFAULT_STATE_NAMES, ["eng-1", "eng-2"]),
+        ("", DEFAULT_STATE_NAMES, ["eng-1", "eng-2"]),
+        (" \t ", DEFAULT_STATE_NAMES, ["eng-1", "eng-2"]),
+        (" , , ", DEFAULT_STATE_NAMES, ["eng-1", "eng-2"]),
         (" Todo , Todo ", ["Todo"], ["eng-2"]),
         ("todo", ["todo"], ["eng-3"]),
         (" Todo , Up Next ", ["Todo", "Up Next"], ["eng-1", "eng-2"]),

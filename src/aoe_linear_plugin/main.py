@@ -47,6 +47,16 @@ def _error(msg_id: Any, kind: str, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32000, "message": message, "data": {"kind": kind}}}
 
 
+def _session_identifiers(snapshot: dict[str, Any]) -> set[str]:
+    """Issues that an active session already covers, so the queue does not repeat them."""
+    return {
+        issue["identifier"]
+        for session in snapshot.get("sessions", [])
+        for issue in session.get("issues", [])
+        if isinstance(issue, dict) and isinstance(issue.get("identifier"), str)
+    }
+
+
 def _path(params: dict[str, Any]) -> str:
     args = params.get("args") or {}
     return args.get("path") or params.get("cwd") or "."
@@ -80,6 +90,9 @@ class Runtime:
         self.suggestion_refresh_pending = False
         self.suggestions_ready = False
         self.suggestion_outcome: dict[str, Any] | None = None
+        self.suggestion_coverage_resync = False
+        self.published_coverage: frozenset[str] | None = None
+        self.discarded_coverage: frozenset[str] | None = None
 
     def send(self, message: dict[str, Any]) -> None:
         with self.lock:
@@ -141,6 +154,14 @@ class Runtime:
             ignore_submodules=self.ignore_submodules,
             use_pull_requests=self.use_pull_requests,
         )
+        coverage = self._coverage()
+        if self.published_coverage is not None and coverage not in {
+            self.published_coverage,
+            self.discarded_coverage,
+        }:
+            # The queue was built for a different set of sessions, so leaving it in place would
+            # keep suggesting work that now has a session, or hide work whose session ended.
+            self.suggestion_refresh_due = True
         self._push()
         active = {item.get("session_id") for item in self.snapshot.get("sessions", [])}
         self._remove_vanished(active)
@@ -175,9 +196,42 @@ class Runtime:
             }
         )
 
+    def _coverage(self) -> frozenset[str]:
+        return frozenset(_session_identifiers(self.snapshot))
+
+    def _session_ids(self) -> list[str]:
+        return sorted(str(session.get("session_id")) for session in self.snapshot.get("sessions", []))
+
+    def _host_sessions_changed(self, discovered: list[Any]) -> bool:
+        """Whether the host reports different sessions than the snapshot discovery used.
+
+        The snapshot only advances on the refresh interval, so it cannot answer this itself when
+        polling is disabled; an unanswered host request is not evidence of a change.
+        """
+        active = self.sessions()
+        if active is None:
+            return False
+        return sorted(str(session.get("id")) for session in active) != discovered
+
+    def _discard_covered_snapshot(self) -> None:
+        """Keep the last-good queue for now: retry once, then wait for the next interval.
+
+        A snapshot the host's sessions have already outrun can be dropped again for the same
+        coverage, so re-paging Linear immediately every time would spin.
+        """
+        coverage = self._coverage()
+        self.refresh_due = True
+        # Never clear a refresh the host or a settings change already queued; only decline to
+        # re-arm discovery for a coverage this worker has already discarded once.
+        if coverage != self.discarded_coverage:
+            self.suggestion_refresh_due = True
+        self.discarded_coverage = coverage
+
     def _publish_suggestion_items(self, items: list[dict[str, Any]]) -> None:
         try:
             self._publish_suggestions(items)
+            self.published_coverage = self._coverage()
+            self.discarded_coverage = None
         except (LinearError, ValueError, TypeError) as exc:
             self._suggestion_error(str(exc))
         except Exception:  # noqa: BLE001  a rejected snapshot must not block session refresh.
@@ -204,7 +258,7 @@ class Runtime:
             self.suggestions_in_flight = True
             threading.Thread(
                 target=self._discover_suggestions,
-                args=(settings,),
+                args=(settings, _session_identifiers(self.snapshot), self._session_ids()),
                 name="linear-suggestions",
                 daemon=True,
             ).start()
@@ -216,17 +270,21 @@ class Runtime:
             sys.stderr.write("Linear suggestion refresh failed unexpectedly.\n")
             self._suggestion_error("Linear suggestion refresh failed unexpectedly.")
 
-    def _discover_suggestions(self, settings: dict[str, Any]) -> None:
+    def _discover_suggestions(self, settings: dict[str, Any], covered: set[str], session_ids: list[str]) -> None:
         """Run the paging requests off the loop thread and hand the outcome back."""
         try:
-            outcome: dict[str, Any] = {"items": suggestion_data.build_suggestions(settings)}
+            outcome: dict[str, Any] = {
+                "items": suggestion_data.build_suggestions(settings, session_identifiers=covered)
+            }
         except (LinearError, ValueError, TypeError) as exc:
             outcome = {"message": str(exc)}
         except Exception:  # noqa: BLE001  one discovery crash must not end the worker.
             sys.stderr.write("Linear suggestion refresh failed unexpectedly.\n")
             outcome = {"message": "Linear suggestion refresh failed unexpectedly."}
-        # The loop drops this result if the scope changed while it was paging.
+        # The loop drops this result if the scope or the sessions it was built against changed.
         outcome["settings"] = settings
+        outcome["covered"] = covered
+        outcome["sessions"] = session_ids
         self.inbox.put({"method": SUGGESTIONS_DONE, "params": outcome})
 
     def _finish_suggestions(self, params: Any) -> None:
@@ -251,6 +309,19 @@ class Runtime:
             return
         items = outcome.get("items")
         if isinstance(items, list):
+            discovered = outcome.get("sessions")
+            if isinstance(discovered, list) and self._host_sessions_changed(discovered):
+                # A session started or vanished while this query was paging, and the snapshot
+                # may never learn about it, so rebuild both instead of publishing the queue.
+                self.suggestion_coverage_resync = False
+                self._discard_covered_snapshot()
+                return
+            if outcome.get("covered") != self._coverage():
+                # A session started or vanished while this query was paging, so its session
+                # coverage is superseded: keep the last-good queue and refetch instead of
+                # publishing a snapshot that hides work or repeats a session.
+                self._discard_covered_snapshot()
+                return
             self._publish_suggestion_items(items)
             return
         message = outcome.get("message")
@@ -375,6 +446,7 @@ class Runtime:
             "suggestion_up_next_states",
             "suggestion_team_scope",
             "suggestion_project_scope",
+            "suggestion_project_statuses",
         ):
             result = self.call_host("config.get", {"key": key})
             value = result.get("value") if isinstance(result, dict) else None
@@ -405,6 +477,21 @@ class Runtime:
         finally:
             self.next_refresh = time.monotonic() + self.interval if self.interval else float("inf")
 
+    def _sessions_changed(self) -> bool:
+        """Whether the host reports sessions the snapshot was not built from.
+
+        Suggestion eligibility derives session coverage from that snapshot, which only advances
+        on the refresh interval and never advances when polling is disabled, so a session created
+        or archived since then would otherwise keep stale coverage forever. An unanswered host
+        request is not evidence of a change and leaves the current coverage in place.
+        """
+        active = self.sessions()
+        if active is None:
+            return False
+        current = {session.get("id") for session in active}
+        known = {session.get("session_id") for session in self.snapshot.get("sessions", [])}
+        return current != known
+
     def _work_pending(self) -> bool:
         """Whether work queued outside the loop still has to run before waiting."""
         return self.configure_due or self.refresh_due or self.suggestion_refresh_due or self.suggestions_ready
@@ -418,7 +505,15 @@ class Runtime:
         if self.refresh_due or time.monotonic() >= self.next_refresh:
             self._scheduled_refresh()
         if not self.stopped and (self.suggestion_refresh_due or time.monotonic() >= self.next_suggestion_refresh):
-            self._start_suggestion_refresh()
+            if not self.suggestion_coverage_resync and self._sessions_changed():
+                # Rebuild the snapshot first so coverage is not derived from a session list that
+                # is already out of date; the next pass retries once either way.
+                self.suggestion_coverage_resync = True
+                self.refresh_due = True
+                self.suggestion_refresh_due = True
+            else:
+                self.suggestion_coverage_resync = False
+                self._start_suggestion_refresh()
 
     def run(self) -> None:
         threading.Thread(target=self._read, daemon=True).start()
