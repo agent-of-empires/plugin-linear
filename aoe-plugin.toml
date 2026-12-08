@@ -1,6 +1,6 @@
 id = "agent-of-empires.linear"
 name = "Linear"
-version = "0.5.0"
+version = "0.5.1"
 api_version = 27
 aoe_version = ">=1.27.0, <2.0.0"
 description = "Linear issue status and work-queue suggestions for Agent of Empires sessions, resolving issues from branches, commits, and pull requests."
