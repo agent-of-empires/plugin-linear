@@ -712,8 +712,8 @@ def test_host_rejection_reports_error_without_publishing_an_empty_replacement(mo
 
 
 def test_issue_that_leaves_the_queue_is_retracted_by_the_next_publish(monkeypatch) -> None:
-    """`suggestions.set` replaces the whole set, so an issue that moved to another workflow
-    state is published away instead of staying visible until its dismissal expires."""
+    """`suggestions.set` replaces the whole set, so an issue that left the configured workflow
+    states is published away instead of staying visible until its dismissal expires."""
     published: list[list[dict[str, object]]] = []
     runtime = Runtime(stdout=io.StringIO())
     monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
