@@ -589,27 +589,70 @@ def test_reenabling_the_source_rebuilds_coverage_before_discovering(monkeypatch)
         "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "ENG-1-old"}], "issues": []}]
     }
     monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
-    runtime.next_refresh = float("inf")  # background polling off
-    discovered: list[str] = []
+    steps: list[str] = []
+
+    def refresh() -> bool:
+        steps.append("rebuild")
+        runtime.snapshot = {
+            "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "ENG-2-new"}], "issues": []}]
+        }
+        runtime.suggestion_rebuild_pending = False
+        return True
 
     def build_suggestions(_settings, **_kwargs):
-        discovered.append("discovered")
+        steps.append("discover")
         return []
 
+    monkeypatch.setattr(runtime, "refresh", refresh)
     monkeypatch.setattr(worker.suggestion_data, "build_suggestions", build_suggestions)
 
     runtime._start_suggestion_refresh()
+    runtime.inbox.get(timeout=5)
 
-    # Discovery waits for a snapshot built while the source was enabled.
+    # The rebuilt coverage is in place before discovery reads it.
+    assert steps == ["rebuild", "discover"]
+    assert runtime.suggestion_rebuild_pending is False
+
+
+def test_failed_rebuild_keeps_the_requirement_instead_of_discovering(monkeypatch) -> None:
+    """A rebuild that never lands must not fall through to discovery on stale coverage."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.suggestion_source_enabled = False
+    monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    attempts: list[str] = []
+    discovered: list[str] = []
+
+    def refresh() -> bool:
+        attempts.append("rebuild")
+        if len(attempts) < 3:
+            return False  # the host does not answer sessions.list yet
+        runtime.suggestion_rebuild_pending = False
+        return True
+
+    def build_suggestions(_settings, **_kwargs):
+        discovered.append("discover")
+        return []
+
+    monkeypatch.setattr(runtime, "refresh", refresh)
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", build_suggestions)
+
+    runtime._start_suggestion_refresh()
+    assert attempts == ["rebuild"]
     assert discovered == []
-    assert runtime.refresh_due is True
-    assert runtime.suggestion_refresh_due is True
+    assert runtime.suggestion_rebuild_pending is True
 
-    # The rebuilt snapshot makes the next attempt discover instead of deferring forever.
-    runtime.refresh_due = False
+    # The requirement outlives the failed attempt instead of being cleared by it.
+    runtime._start_suggestion_refresh()
+    assert attempts == ["rebuild", "rebuild"]
+    assert discovered == []
+    assert runtime.suggestion_rebuild_pending is True
+
+    # Once a rebuild succeeds, discovery runs against it.
     runtime._start_suggestion_refresh()
     runtime.inbox.get(timeout=5)
-    assert discovered == ["discovered"]
+    assert attempts == ["rebuild", "rebuild", "rebuild"]
+    assert discovered == ["discover"]
+    assert runtime.suggestion_rebuild_pending is False
 
 
 def test_disabled_suggestion_source_does_not_query_linear(monkeypatch) -> None:

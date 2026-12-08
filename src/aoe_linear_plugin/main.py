@@ -94,6 +94,9 @@ class Runtime:
         # Tri-state: None until the source is first consulted, so an unknown source still gets
         # a coverage check while a switched-off one costs nothing.
         self.suggestion_source_enabled: bool | None = None
+        # Set when the disabled period skipped coverage validation for this snapshot, and only
+        # cleared by a refresh that actually rebuilt it.
+        self.suggestion_rebuild_pending = False
         self.published_coverage: frozenset[str] | None = None
         self.discarded_coverage: frozenset[str] | None = None
 
@@ -148,15 +151,17 @@ class Runtime:
         # Mirror the exclusion list in case the host ignores the request parameter.
         return [item for item in values if not any(item.get(flag) for flag in exclude)]
 
-    def refresh(self, sessions: list[dict[str, Any]] | None = None) -> None:
+    def refresh(self, sessions: list[dict[str, Any]] | None = None) -> bool:
+        """Rebuild the snapshot, reporting whether its coverage actually advanced."""
         sessions = self.sessions() if sessions is None else sessions
         if sessions is None or self.stopped:
-            return
+            return False
         self.snapshot = refresh_data.build_snapshot(
             sessions,
             ignore_submodules=self.ignore_submodules,
             use_pull_requests=self.use_pull_requests,
         )
+        self.suggestion_rebuild_pending = False
         coverage = self._coverage()
         if self.published_coverage is not None and coverage not in {
             self.published_coverage,
@@ -169,6 +174,7 @@ class Runtime:
         active = {item.get("session_id") for item in self.snapshot.get("sessions", [])}
         self._remove_vanished(active)
         self.pushed = {sid for sid in active if isinstance(sid, str)}
+        return True
 
     def _suggestion_enabled(self) -> bool:
         sources = self.call_host("suggestions.sources", {})
@@ -255,18 +261,19 @@ class Runtime:
         self.next_suggestion_refresh = time.monotonic() + self.suggestion_interval
         try:
             enabled = self._suggestion_enabled()
-            previously_disabled = self.suggestion_source_enabled is False
+            if self.suggestion_source_enabled is False:
+                # While the source was off the freshness check skipped the checkout probe, so
+                # nothing the snapshot holds was validated against the live branches: the
+                # coverage may describe a branch the session has already left.
+                self.suggestion_rebuild_pending = True
             self.suggestion_source_enabled = enabled
             if not enabled:
                 self._publish_suggestion_items([])
                 return
-            if previously_disabled:
-                # While the source was off the freshness check skipped the checkout probe, so the
-                # snapshot may describe a branch the session has already left. Rebuilding it first
-                # keeps re-enabling from publishing a queue built for the previous branch; the
-                # record above makes this deferral happen once instead of on every attempt.
-                self.refresh_due = True
-                self.suggestion_refresh_due = True
+            if self.suggestion_rebuild_pending and not self.refresh():
+                # The rebuild did not land, so this pass declines to discover on coverage the
+                # disabled period never validated. The flag outlives the failed attempt, and the
+                # deadline above retries it without restoring probes while the source is off.
                 return
             settings = dict(self.suggestion_settings)
             self.suggestions_in_flight = True
