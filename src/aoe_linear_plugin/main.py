@@ -151,17 +151,19 @@ class Runtime:
         # Mirror the exclusion list in case the host ignores the request parameter.
         return [item for item in values if not any(item.get(flag) for flag in exclude)]
 
-    def refresh(self, sessions: list[dict[str, Any]] | None = None) -> bool:
-        """Rebuild the snapshot, reporting whether its coverage actually advanced."""
+    def refresh(self, sessions: list[dict[str, Any]] | None = None) -> None:
         sessions = self.sessions() if sessions is None else sessions
         if sessions is None or self.stopped:
-            return False
+            return
         self.snapshot = refresh_data.build_snapshot(
             sessions,
             ignore_submodules=self.ignore_submodules,
             use_pull_requests=self.use_pull_requests,
         )
-        self.suggestion_rebuild_pending = False
+        if not self.snapshot.get("rate_limited"):
+            # A backoff fallback reuses the cached checkouts instead of inspecting them, so it
+            # cannot settle the re-enablement requirement the way a discovered build does.
+            self.suggestion_rebuild_pending = False
         coverage = self._coverage()
         if self.published_coverage is not None and coverage not in {
             self.published_coverage,
@@ -174,7 +176,6 @@ class Runtime:
         active = {item.get("session_id") for item in self.snapshot.get("sessions", [])}
         self._remove_vanished(active)
         self.pushed = {sid for sid in active if isinstance(sid, str)}
-        return True
 
     def _suggestion_enabled(self) -> bool:
         sources = self.call_host("suggestions.sources", {})
@@ -270,11 +271,16 @@ class Runtime:
             if not enabled:
                 self._publish_suggestion_items([])
                 return
-            if self.suggestion_rebuild_pending and not self.refresh():
-                # The rebuild did not land, so this pass declines to discover on coverage the
-                # disabled period never validated. The flag outlives the failed attempt, and the
-                # deadline above retries it without restoring probes while the source is off.
-                return
+            if self.suggestion_rebuild_pending:
+                # Rebuild first: while the source was off nothing validated these checkouts, so
+                # the snapshot may describe a branch the session has already left.
+                self.refresh()
+                if self.suggestion_rebuild_pending:
+                    # The rebuild did not land, so this pass declines to discover on coverage the
+                    # disabled period never validated. The flag outlives the failed attempt, and
+                    # the deadline above retries it without restoring probes while the source is
+                    # off.
+                    return
             settings = dict(self.suggestion_settings)
             self.suggestions_in_flight = True
             threading.Thread(

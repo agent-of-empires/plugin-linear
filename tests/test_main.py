@@ -591,13 +591,12 @@ def test_reenabling_the_source_rebuilds_coverage_before_discovering(monkeypatch)
     monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
     steps: list[str] = []
 
-    def refresh() -> bool:
+    def refresh() -> None:
         steps.append("rebuild")
         runtime.snapshot = {
             "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "ENG-2-new"}], "issues": []}]
         }
         runtime.suggestion_rebuild_pending = False
-        return True
 
     def build_suggestions(_settings, **_kwargs):
         steps.append("discover")
@@ -622,12 +621,11 @@ def test_failed_rebuild_keeps_the_requirement_instead_of_discovering(monkeypatch
     attempts: list[str] = []
     discovered: list[str] = []
 
-    def refresh() -> bool:
+    def refresh() -> None:
         attempts.append("rebuild")
         if len(attempts) < 3:
-            return False  # the host does not answer sessions.list yet
+            return  # the host does not answer sessions.list yet
         runtime.suggestion_rebuild_pending = False
-        return True
 
     def build_suggestions(_settings, **_kwargs):
         discovered.append("discover")
@@ -652,6 +650,30 @@ def test_failed_rebuild_keeps_the_requirement_instead_of_discovering(monkeypatch
     runtime.inbox.get(timeout=5)
     assert attempts == ["rebuild", "rebuild", "rebuild"]
     assert discovered == ["discover"]
+    assert runtime.suggestion_rebuild_pending is False
+
+
+def test_rate_limited_rebuild_does_not_settle_the_requirement(monkeypatch) -> None:
+    """A backoff build reuses cached checkouts, so it cannot clear the pending rebuild."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.suggestion_rebuild_pending = True
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1", "project_path": "/repo"}])
+    monkeypatch.setattr(
+        worker.refresh_data,
+        "build_snapshot",
+        lambda *_args, **_kwargs: {
+            "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "ENG-1-old"}], "issues": []}],
+            "rate_limited": True,
+        },
+    )
+
+    runtime.refresh()
+
+    assert runtime.suggestion_rebuild_pending is True
+
+    # A build that actually inspected the checkouts does settle it.
+    monkeypatch.setattr(worker.refresh_data, "build_snapshot", lambda *_args, **_kwargs: {"sessions": []})
+    runtime.refresh()
     assert runtime.suggestion_rebuild_pending is False
 
 
