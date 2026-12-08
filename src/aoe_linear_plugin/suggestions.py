@@ -136,6 +136,19 @@ def _pages(
         after = cursor
 
 
+def _group_key(*names: Any) -> str | None:
+    """The human-readable key AoE groups and maps this suggestion's session under.
+
+    The host shows the key as the suggestion group's heading, so a Linear project name
+    (or, for an issue without a project, its team name) reads better than an opaque UUID.
+    A missing name falls back to the next candidate, and the last is the stable id.
+    """
+    for name in names:
+        if isinstance(name, str) and name.strip():
+            return _bounded(name.strip(), 256)
+    return None
+
+
 def _suggestion(issue: dict[str, Any]) -> dict[str, Any] | None:
     issue_id = issue.get("id")
     identifier = issue.get("identifier")
@@ -153,7 +166,6 @@ def _suggestion(issue: dict[str, Any]) -> dict[str, Any] | None:
     if not _valid_source_url(url) or len(issue_id.encode("utf-8")) > 256:
         raise LinearGraphQLError("Linear returned an invalid suggestion identity or URL.")
     project = issue.get("project") or {}
-    project_id = project.get("id")
     project_name = project.get("name")
     description = issue.get("description")
     details = (
@@ -166,9 +178,7 @@ def _suggestion(issue: dict[str, Any]) -> dict[str, Any] | None:
     priority = issue.get("priority")
     team_name = team.get("name") or "Linear"
     display_title = _bounded(f"{identifier}: {title}", 512)
-    mapping_key = project_id if isinstance(project_id, str) and project_id else team.get("id")
-    if isinstance(mapping_key, str) and (not mapping_key.strip() or len(mapping_key.encode("utf-8")) > 256):
-        raise LinearGraphQLError("Linear returned an invalid suggestion project key.")
+    mapping_key = _group_key(project_name, team.get("name"), team.get("key"), team.get("id"))
     return {
         "id": issue_id,
         "title": display_title,
@@ -220,6 +230,9 @@ def _project_suggestion(project: dict[str, Any]) -> dict[str, Any] | None:
     slug = project.get("slugId")
     priority = project.get("priority")
     display_title = _bounded(name, 512)
+    mapping_key = _group_key(name, project_id)
+    if mapping_key is None:
+        raise LinearGraphQLError("Linear returned an invalid suggestion project key.")
     return {
         "id": project_id,
         "title": display_title,
@@ -227,7 +240,7 @@ def _project_suggestion(project: dict[str, Any]) -> dict[str, Any] | None:
         "source_url": url,
         "source_ref": _bounded(slug if isinstance(slug, str) and slug.strip() else name, 2048),
         "preview": _bounded(details, 16384),
-        "mapping_key": project_id,
+        "mapping_key": mapping_key,
         "criterion": CRITERION,
         "variables": {
             "identifier": _bounded(slug if isinstance(slug, str) else "", 2048),
@@ -362,6 +375,9 @@ def discover_suggestions(
             "filter": {
                 "assignee": {"id": {"eq": viewer_id}},
                 "state": {"name": {"in": sorted(states)}, "type": {"nin": ["completed", "canceled"]}},
+                # Work waiting on another open issue is not work a session can start yet;
+                # Linear counts a link whose blocker is closed as a related link, not this.
+                "hasBlockedByRelations": {"eq": False},
             }
         },
         "issues",
