@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/agent-of-empires/plugin-linear/compare/v0.5.1...v0.5.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **suggestions:** group by project name and skip blocked issues ([#58](https://github.com/agent-of-empires/plugin-linear/issues/58)) ([63feba1](https://github.com/agent-of-empires/plugin-linear/commit/63feba1a3a8a3b33dcc58d0710a4a01c0a1a665b))
+
 ## [0.5.1](https://github.com/agent-of-empires/plugin-linear/compare/v0.5.0...v0.5.1) (2026-12-08)
 
 
