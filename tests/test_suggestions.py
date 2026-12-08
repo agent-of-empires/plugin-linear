@@ -120,9 +120,9 @@ def test_discovery_exposes_mapping_key_and_template_variables_without_embedding_
     item = items[0]
     assert item["id"] == "eng-1"
     assert item["source_ref"] == "ENG-1"
-    assert item["source_url"] == "https://linear.app/acme/issue/eng-1/improve-sync"
-    assert item["mapping_key"] == "project-1"
     assert item["criterion"] == "assigned_up_next"
+    assert item["source_url"] == "https://linear.app/acme/issue/eng-1/improve-sync"
+    assert item["mapping_key"] == "Mobile"
     assert item["variables"] == {
         "identifier": "ENG-1",
         "title": "Improve sync",
@@ -138,7 +138,17 @@ def test_discovery_exposes_mapping_key_and_template_variables_without_embedding_
             "name": {"in": ["In Progress", "Testing", "Todo", "Triage", "Up Next"]},
             "type": {"nin": ["completed", "canceled"]},
         },
+        "hasBlockedByRelations": {"eq": False},
     }
+
+
+def test_a_group_keys_off_the_project_name_and_falls_back_to_the_team():
+    client = Client([page([issue(), {**issue("ENG-2"), "project": None}])])
+
+    items = discover_suggestions(client)
+
+    assert items[0]["mapping_key"] == "Mobile"
+    assert items[1]["mapping_key"] == "Engineering"
 
 
 def test_all_pages_are_fetched_then_closed_unassigned_and_out_of_scope_items_retracted():
@@ -234,7 +244,7 @@ def test_projects_you_lead_in_the_configured_statuses_are_suggested():
     assert [item["id"] for item in items] == ["eng-1", "project-1", "project-2"]
     lead = next(item for item in items if item["id"] == "project-1")
     assert lead["reason"] == "You lead this project · Planned"
-    assert lead["mapping_key"] == "project-1"
+    assert lead["mapping_key"] == "Mobile relaunch"
     assert lead["source_url"] == "https://linear.app/acme/project/mobile-relaunch-project-1"
     assert lead["variables"]["project"] == "Mobile relaunch"
     assert "Ship the relaunch." not in lead["draft"]["prompt"]
@@ -301,7 +311,7 @@ def test_configured_workflow_names_and_project_filters_are_exact():
         },
     )
     assert [item["id"] for item in items] == ["eng-2"]
-    assert items[0]["mapping_key"] == "project-1"
+    assert items[0]["mapping_key"] == "Mobile"
     assert client.calls[1][1]["filter"]["state"] == {
         "name": {"in": ["Todo"]},
         "type": {"nin": ["completed", "canceled"]},
