@@ -711,6 +711,32 @@ def test_host_rejection_reports_error_without_publishing_an_empty_replacement(mo
     assert messages[-1]["params"]["message"] == "AoE rejected the Linear suggestions snapshot."
 
 
+def test_issue_that_leaves_the_queue_is_retracted_by_the_next_publish(monkeypatch) -> None:
+    """`suggestions.set` replaces the whole set, so an issue that moved to another workflow
+    state is published away instead of staying visible until its dismissal expires."""
+    published: list[list[dict[str, object]]] = []
+    runtime = Runtime(stdout=io.StringIO())
+    monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    monkeypatch.setattr(runtime, "_host_sessions_changed", lambda _discovered: False)
+    monkeypatch.setattr(
+        runtime,
+        "_publish_suggestions",
+        lambda items: published.append(items) or {"ok": True},
+    )
+
+    for items in ([{"id": "eng-1"}], []):
+        monkeypatch.setattr(
+            worker.suggestion_data,
+            "build_suggestions",
+            lambda *_args, _queued=items, **_kwargs: _queued,
+        )
+        runtime._start_suggestion_refresh()
+        runtime.handle(runtime.inbox.get(timeout=5))
+        runtime._flush_suggestions()
+
+    assert published == [[{"id": "eng-1"}], []]
+
+
 def test_suggestion_refresh_uses_host_interval_independently(monkeypatch) -> None:
     runtime = Runtime(stdout=io.StringIO())
     runtime.handle({"method": "suggestions.refresh", "params": {"refresh_minutes": 30}})

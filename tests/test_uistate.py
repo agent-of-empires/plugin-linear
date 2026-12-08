@@ -53,10 +53,11 @@ def test_session_ui_shows_linear_status_and_selectable_linked_issues(recorded_li
     assert set(by_slot) == {ROW_BADGE_SLOT[0], PANE_SLOT[0]}
     assert by_slot[ROW_BADGE_SLOT[0]]["items"] == [
         {
+            "icon": "circle-dot",
             "text": "◐",
             "tone": "info",
             "href": "https://linear.app/acme/issue/ENG-1",
-            "tooltip": "In Progress · Urgent",
+            "tooltip": "ENG-1 · In Progress · Urgent",
         }
     ]
     assert by_slot[ROW_BADGE_SLOT[0]]["href"] == "https://linear.app/acme/issue/ENG-1"
