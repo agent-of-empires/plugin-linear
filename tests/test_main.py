@@ -529,6 +529,58 @@ def test_session_change_detection_treats_an_unanswered_host_request_as_unchanged
     assert runtime._sessions_changed() is True
 
 
+def test_same_session_id_branch_change_refreshes_coverage_with_polling_off(tmp_path: Path, monkeypatch) -> None:
+    """A session that switches branches keeps its id, so ids alone cannot decide freshness."""
+    subprocess.run(["git", "init", "-b", "ENG-1-old", str(tmp_path)], check=True, capture_output=True)
+    path = os.path.realpath(str(tmp_path))
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "repos": [{"path": path, "branch": "ENG-1-old"}], "issues": []}]
+    }
+    session = {"id": "s1", "project_path": path}
+    monkeypatch.setattr(runtime, "sessions", lambda: [session])
+    runtime.next_refresh = float("inf")  # background polling off
+
+    assert runtime._sessions_changed() is False
+
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "symbolic-ref", "HEAD", "refs/heads/ENG-2-new"],
+        check=True,
+        capture_output=True,
+    )
+
+    assert runtime._sessions_changed() is True
+
+    started: list[bool] = []
+    monkeypatch.setattr(runtime, "_start_suggestion_refresh", lambda: started.append(True))
+    monkeypatch.setattr(runtime, "_scheduled_refresh", lambda: None)
+    runtime.next_suggestion_refresh = 0.0
+    runtime._run_due_work()
+
+    # The queue is rebuilt from a snapshot of the new branch instead of discovering on stale coverage.
+    assert started == []
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+    assert runtime.suggestion_coverage_resync is True
+
+
+def test_disabled_source_does_not_probe_checkout_branches(monkeypatch) -> None:
+    """With the source off, the coverage check must not turn into background polling."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.suggestion_source_enabled = False
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "main"}], "issues": []}]
+    }
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1", "project_path": "/repo"}])
+    monkeypatch.setattr(
+        worker.refresh_data,
+        "discover_checkouts",
+        lambda *_args, **_kwargs: pytest.fail("probed checkouts for a disabled source"),
+    )
+
+    assert runtime._sessions_changed() is False
+
+
 def test_disabled_suggestion_source_does_not_query_linear(monkeypatch) -> None:
     output = io.StringIO()
     runtime = Runtime(stdout=output)
