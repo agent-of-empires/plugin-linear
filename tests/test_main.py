@@ -581,6 +581,37 @@ def test_disabled_source_does_not_probe_checkout_branches(monkeypatch) -> None:
     assert runtime._sessions_changed() is False
 
 
+def test_reenabling_the_source_rebuilds_coverage_before_discovering(monkeypatch) -> None:
+    """A source that was off never validated branches, so the first enabled run cannot publish."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.suggestion_source_enabled = False
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "ENG-1-old"}], "issues": []}]
+    }
+    monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    runtime.next_refresh = float("inf")  # background polling off
+    discovered: list[str] = []
+
+    def build_suggestions(_settings, **_kwargs):
+        discovered.append("discovered")
+        return []
+
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", build_suggestions)
+
+    runtime._start_suggestion_refresh()
+
+    # Discovery waits for a snapshot built while the source was enabled.
+    assert discovered == []
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+
+    # The rebuilt snapshot makes the next attempt discover instead of deferring forever.
+    runtime.refresh_due = False
+    runtime._start_suggestion_refresh()
+    runtime.inbox.get(timeout=5)
+    assert discovered == ["discovered"]
+
+
 def test_disabled_suggestion_source_does_not_query_linear(monkeypatch) -> None:
     output = io.StringIO()
     runtime = Runtime(stdout=output)

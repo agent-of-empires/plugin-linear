@@ -255,9 +255,18 @@ class Runtime:
         self.next_suggestion_refresh = time.monotonic() + self.suggestion_interval
         try:
             enabled = self._suggestion_enabled()
+            previously_disabled = self.suggestion_source_enabled is False
             self.suggestion_source_enabled = enabled
             if not enabled:
                 self._publish_suggestion_items([])
+                return
+            if previously_disabled:
+                # While the source was off the freshness check skipped the checkout probe, so the
+                # snapshot may describe a branch the session has already left. Rebuilding it first
+                # keeps re-enabling from publishing a queue built for the previous branch; the
+                # record above makes this deferral happen once instead of on every attempt.
+                self.refresh_due = True
+                self.suggestion_refresh_due = True
                 return
             settings = dict(self.suggestion_settings)
             self.suggestions_in_flight = True
