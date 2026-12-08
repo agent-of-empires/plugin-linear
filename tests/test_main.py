@@ -529,6 +529,154 @@ def test_session_change_detection_treats_an_unanswered_host_request_as_unchanged
     assert runtime._sessions_changed() is True
 
 
+def test_same_session_id_branch_change_refreshes_coverage_with_polling_off(tmp_path: Path, monkeypatch) -> None:
+    """A session that switches branches keeps its id, so ids alone cannot decide freshness."""
+    subprocess.run(["git", "init", "-b", "ENG-1-old", str(tmp_path)], check=True, capture_output=True)
+    path = os.path.realpath(str(tmp_path))
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "repos": [{"path": path, "branch": "ENG-1-old"}], "issues": []}]
+    }
+    session = {"id": "s1", "project_path": path}
+    monkeypatch.setattr(runtime, "sessions", lambda: [session])
+    runtime.next_refresh = float("inf")  # background polling off
+
+    assert runtime._sessions_changed() is False
+
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "symbolic-ref", "HEAD", "refs/heads/ENG-2-new"],
+        check=True,
+        capture_output=True,
+    )
+
+    assert runtime._sessions_changed() is True
+
+    started: list[bool] = []
+    monkeypatch.setattr(runtime, "_start_suggestion_refresh", lambda: started.append(True))
+    monkeypatch.setattr(runtime, "_scheduled_refresh", lambda: None)
+    runtime.next_suggestion_refresh = 0.0
+    runtime._run_due_work()
+
+    # The queue is rebuilt from a snapshot of the new branch instead of discovering on stale coverage.
+    assert started == []
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+    assert runtime.suggestion_coverage_resync is True
+
+
+def test_disabled_source_does_not_probe_checkout_branches(monkeypatch) -> None:
+    """With the source off, the coverage check must not turn into background polling."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.suggestion_source_enabled = False
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "main"}], "issues": []}]
+    }
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1", "project_path": "/repo"}])
+    monkeypatch.setattr(
+        worker.refresh_data,
+        "discover_checkouts",
+        lambda *_args, **_kwargs: pytest.fail("probed checkouts for a disabled source"),
+    )
+
+    assert runtime._sessions_changed() is False
+
+
+def test_reenabling_the_source_rebuilds_coverage_before_discovering(monkeypatch) -> None:
+    """A source that was off never validated branches, so the first enabled run cannot publish."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.suggestion_source_enabled = False
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "ENG-1-old"}], "issues": []}]
+    }
+    monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    steps: list[str] = []
+
+    def refresh() -> None:
+        steps.append("rebuild")
+        runtime.snapshot = {
+            "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "ENG-2-new"}], "issues": []}]
+        }
+        runtime.suggestion_rebuild_pending = False
+
+    def build_suggestions(_settings, **_kwargs):
+        steps.append("discover")
+        return []
+
+    monkeypatch.setattr(runtime, "refresh", refresh)
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", build_suggestions)
+
+    runtime._start_suggestion_refresh()
+    runtime.inbox.get(timeout=5)
+
+    # The rebuilt coverage is in place before discovery reads it.
+    assert steps == ["rebuild", "discover"]
+    assert runtime.suggestion_rebuild_pending is False
+
+
+def test_failed_rebuild_keeps_the_requirement_instead_of_discovering(monkeypatch) -> None:
+    """A rebuild that never lands must not fall through to discovery on stale coverage."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.suggestion_source_enabled = False
+    monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    attempts: list[str] = []
+    discovered: list[str] = []
+
+    def refresh() -> None:
+        attempts.append("rebuild")
+        if len(attempts) < 3:
+            return  # the host does not answer sessions.list yet
+        runtime.suggestion_rebuild_pending = False
+
+    def build_suggestions(_settings, **_kwargs):
+        discovered.append("discover")
+        return []
+
+    monkeypatch.setattr(runtime, "refresh", refresh)
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", build_suggestions)
+
+    runtime._start_suggestion_refresh()
+    assert attempts == ["rebuild"]
+    assert discovered == []
+    assert runtime.suggestion_rebuild_pending is True
+
+    # The requirement outlives the failed attempt instead of being cleared by it.
+    runtime._start_suggestion_refresh()
+    assert attempts == ["rebuild", "rebuild"]
+    assert discovered == []
+    assert runtime.suggestion_rebuild_pending is True
+
+    # Once a rebuild succeeds, discovery runs against it.
+    runtime._start_suggestion_refresh()
+    runtime.inbox.get(timeout=5)
+    assert attempts == ["rebuild", "rebuild", "rebuild"]
+    assert discovered == ["discover"]
+    assert runtime.suggestion_rebuild_pending is False
+
+
+def test_rate_limited_rebuild_does_not_settle_the_requirement(monkeypatch) -> None:
+    """A backoff build reuses cached checkouts, so it cannot clear the pending rebuild."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.suggestion_rebuild_pending = True
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1", "project_path": "/repo"}])
+    monkeypatch.setattr(
+        worker.refresh_data,
+        "build_snapshot",
+        lambda *_args, **_kwargs: {
+            "sessions": [{"session_id": "s1", "repos": [{"path": "/repo", "branch": "ENG-1-old"}], "issues": []}],
+            "rate_limited": True,
+        },
+    )
+
+    runtime.refresh()
+
+    assert runtime.suggestion_rebuild_pending is True
+
+    # A build that actually inspected the checkouts does settle it.
+    monkeypatch.setattr(worker.refresh_data, "build_snapshot", lambda *_args, **_kwargs: {"sessions": []})
+    runtime.refresh()
+    assert runtime.suggestion_rebuild_pending is False
+
+
 def test_disabled_suggestion_source_does_not_query_linear(monkeypatch) -> None:
     output = io.StringIO()
     runtime = Runtime(stdout=output)

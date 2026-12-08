@@ -91,6 +91,12 @@ class Runtime:
         self.suggestions_ready = False
         self.suggestion_outcome: dict[str, Any] | None = None
         self.suggestion_coverage_resync = False
+        # Tri-state: None until the source is first consulted, so an unknown source still gets
+        # a coverage check while a switched-off one costs nothing.
+        self.suggestion_source_enabled: bool | None = None
+        # Set when the disabled period skipped coverage validation for this snapshot, and only
+        # cleared by a refresh that actually rebuilt it.
+        self.suggestion_rebuild_pending = False
         self.published_coverage: frozenset[str] | None = None
         self.discarded_coverage: frozenset[str] | None = None
 
@@ -154,6 +160,10 @@ class Runtime:
             ignore_submodules=self.ignore_submodules,
             use_pull_requests=self.use_pull_requests,
         )
+        if not self.snapshot.get("rate_limited"):
+            # A backoff fallback reuses the cached checkouts instead of inspecting them, so it
+            # cannot settle the re-enablement requirement the way a discovered build does.
+            self.suggestion_rebuild_pending = False
         coverage = self._coverage()
         if self.published_coverage is not None and coverage not in {
             self.published_coverage,
@@ -251,9 +261,26 @@ class Runtime:
             return
         self.next_suggestion_refresh = time.monotonic() + self.suggestion_interval
         try:
-            if not self._suggestion_enabled():
+            enabled = self._suggestion_enabled()
+            if self.suggestion_source_enabled is False:
+                # While the source was off the freshness check skipped the checkout probe, so
+                # nothing the snapshot holds was validated against the live branches: the
+                # coverage may describe a branch the session has already left.
+                self.suggestion_rebuild_pending = True
+            self.suggestion_source_enabled = enabled
+            if not enabled:
                 self._publish_suggestion_items([])
                 return
+            if self.suggestion_rebuild_pending:
+                # Rebuild first: while the source was off nothing validated these checkouts, so
+                # the snapshot may describe a branch the session has already left.
+                self.refresh()
+                if self.suggestion_rebuild_pending:
+                    # The rebuild did not land, so this pass declines to discover on coverage the
+                    # disabled period never validated. The flag outlives the failed attempt, and
+                    # the deadline above retries it without restoring probes while the source is
+                    # off.
+                    return
             settings = dict(self.suggestion_settings)
             self.suggestions_in_flight = True
             threading.Thread(
@@ -477,20 +504,64 @@ class Runtime:
         finally:
             self.next_refresh = time.monotonic() + self.interval if self.interval else float("inf")
 
+    def _checkout_branches(self, sessions: list[dict[str, Any]]) -> dict[str, frozenset[tuple[str, str]]]:
+        """Each session's checkout identity, from local git only.
+
+        A session keeps its id when it switches branches, and the branch is what decides which
+        issues it covers. Local discovery costs a git call per checkout and no Linear request,
+        which is what makes it affordable on the suggestion path with polling disabled.
+        """
+        branches: dict[str, frozenset[tuple[str, str]]] = {}
+        for session in sessions:
+            session_id = session.get("id")
+            if not isinstance(session_id, str):
+                continue
+            checkouts = refresh_data.discover_checkouts(session, ignore_submodules=self.ignore_submodules)
+            branches[session_id] = frozenset((checkout["path"], checkout["branch"]) for checkout in checkouts)
+        return branches
+
+    def _snapshot_checkout_branches(self) -> dict[str, frozenset[tuple[str, str]]]:
+        """The checkout identity the snapshot's coverage was built from."""
+        branches: dict[str, frozenset[tuple[str, str]]] = {}
+        for session in self.snapshot.get("sessions", []):
+            repos = session.get("repos")
+            session_id = session.get("session_id")
+            if not isinstance(session_id, str):
+                continue
+            # A session the snapshot recorded no checkouts for covers no branches, which has to
+            # compare equal to a session that locally discovers none.
+            if not isinstance(repos, list):
+                branches[session_id] = frozenset()
+                continue
+            branches[session_id] = frozenset(
+                (repo["path"], repo["branch"])
+                for repo in repos
+                if isinstance(repo, dict) and isinstance(repo.get("path"), str) and isinstance(repo.get("branch"), str)
+            )
+        return branches
+
     def _sessions_changed(self) -> bool:
-        """Whether the host reports sessions the snapshot was not built from.
+        """Whether the host reports sessions the snapshot's coverage no longer describes.
 
         Suggestion eligibility derives session coverage from that snapshot, which only advances
         on the refresh interval and never advances when polling is disabled, so a session created
-        or archived since then would otherwise keep stale coverage forever. An unanswered host
-        request is not evidence of a change and leaves the current coverage in place.
+        or archived since then would otherwise keep stale coverage forever. A session that stays
+        while it switches branches is the same problem in a different shape: it keeps its id but
+        covers a different issue, which would both hide the old one and suggest the new one. Ids
+        are therefore compared together with the branches the snapshot's coverage came from. An
+        unanswered host request is not evidence of a change and leaves coverage in place, and a
+        switched-off source skips the branch probe so it cannot become polling by another name.
         """
         active = self.sessions()
         if active is None:
             return False
         current = {session.get("id") for session in active}
         known = {session.get("session_id") for session in self.snapshot.get("sessions", [])}
-        return current != known
+        if current != known:
+            return True
+        if self.suggestion_source_enabled is False:
+            return False
+        return self._checkout_branches(active) != self._snapshot_checkout_branches()
 
     def _work_pending(self) -> bool:
         """Whether work queued outside the loop still has to run before waiting."""
