@@ -157,6 +157,29 @@ def _group_key(*names: Any) -> str | None:
     return None
 
 
+def _disambiguate_mapping_keys(items: list[dict[str, Any]]) -> None:
+    """Keep two different Linear groups from sharing one mapping key.
+
+    The host stores the user's project mapping per key, so two groups that happen to
+    share a readable name, such as one project name per team, would share one mapping
+    and a session started from either could open in the other's repository. A key one
+    group holds is left as it is; a shared key gains the group's stable id, which is
+    the same for an issue inside a project and for that project's own suggestion, so
+    the two stay linked to one mapping.
+    """
+    owners: dict[str, set[str]] = {}
+    for item in items:
+        key = item.get("mapping_key")
+        group = item.get("_group_id")
+        if isinstance(key, str) and isinstance(group, str):
+            owners.setdefault(key, set()).add(group)
+    for item in items:
+        key = item.get("mapping_key")
+        group = item.get("_group_id")
+        if isinstance(key, str) and isinstance(group, str) and len(owners[key]) > 1:
+            item["mapping_key"] = _bounded(f"{key} ({group})", 256)
+
+
 def _suggestion(issue: dict[str, Any]) -> dict[str, Any] | None:
     issue_id = issue.get("id")
     identifier = issue.get("identifier")
@@ -187,6 +210,7 @@ def _suggestion(issue: dict[str, Any]) -> dict[str, Any] | None:
     team_name = team.get("name") or "Linear"
     display_title = _bounded(f"{identifier}: {title}", 512)
     mapping_key = _group_key(project_name, team.get("name"), team.get("key"), team.get("id"))
+    group_id = _group_key(project.get("id"), team.get("id"))
     return {
         "id": issue_id,
         "title": display_title,
@@ -211,6 +235,7 @@ def _suggestion(issue: dict[str, Any]) -> dict[str, Any] | None:
             priority if isinstance(priority, int) and not isinstance(priority, bool) and 1 <= priority <= 4 else 5
         ),
         "_created": issue.get("createdAt") or "",
+        "_group_id": group_id,
     }
 
 
@@ -239,6 +264,7 @@ def _project_suggestion(project: dict[str, Any]) -> dict[str, Any] | None:
     priority = project.get("priority")
     display_title = _bounded(name, 512)
     mapping_key = _group_key(name, project_id)
+    group_id = _group_key(project_id)
     if mapping_key is None:
         raise LinearGraphQLError("Linear returned an invalid suggestion project key.")
     return {
@@ -265,6 +291,7 @@ def _project_suggestion(project: dict[str, Any]) -> dict[str, Any] | None:
             priority if isinstance(priority, int) and not isinstance(priority, bool) and 1 <= priority <= 4 else 5
         ),
         "_created": project.get("createdAt") or "",
+        "_group_id": group_id,
     }
 
 
@@ -426,6 +453,9 @@ def discover_suggestions(
         if suggestion["id"] not in seen_ids:
             seen_ids.add(suggestion["id"])
             output.append(suggestion)
+    _disambiguate_mapping_keys(output)
+    for item in output:
+        item.pop("_group_id")
     output.sort(key=lambda item: (item.pop("_priority"), item.pop("_created"), item["id"]))
     return output[:MAX_ITEMS]
 

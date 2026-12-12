@@ -149,6 +149,40 @@ def test_a_group_keys_off_the_project_name_and_falls_back_to_the_team():
 
     assert items[0]["mapping_key"] == "Mobile"
     assert items[1]["mapping_key"] == "Engineering"
+    # The stable group id is discovery's own bookkeeping, not an item field the host reads.
+    assert all("_group_id" not in item for item in items)
+
+
+def test_groups_that_share_a_name_still_get_one_mapping_key_each():
+    same_name = {
+        **issue("PRD-1"),
+        "team": {"id": "team-2", "key": "PRD", "name": "Product"},
+        "project": {"id": "project-2", "name": "Mobile"},
+    }
+
+    items = discover_suggestions(Client([page([issue(), same_name])]))
+
+    # One key per Linear group: sharing one would share one repository mapping, and a
+    # session started from either group could open in the other's project.
+    assert {item["id"]: item["mapping_key"] for item in items} == {
+        "eng-1": "Mobile (project-1)",
+        "prd-1": "Mobile (project-2)",
+    }
+
+
+def test_a_shared_key_keeps_an_issue_and_its_own_project_on_one_mapping():
+    same_name = {
+        **issue("PRD-1"),
+        "team": {"id": "team-2", "key": "PRD", "name": "Product"},
+        "project": {"id": "project-2", "name": "Mobile"},
+    }
+    client = Client([page([issue(), same_name])], [project_page([project("project-1", name="Mobile")])])
+
+    items = discover_suggestions(client)
+
+    keys = {item["id"]: item["mapping_key"] for item in items}
+    assert keys["eng-1"] == keys["project-1"] == "Mobile (project-1)"
+    assert keys["prd-1"] == "Mobile (project-2)"
 
 
 def test_all_pages_are_fetched_then_closed_unassigned_and_out_of_scope_items_retracted():
