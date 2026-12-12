@@ -266,13 +266,31 @@ def test_project_status_setting_accepts_names_and_lifecycle_types():
 
 def test_team_scope_is_matched_by_the_lead_project_request_not_one_team_page():
     client = Client([page([])], [project_page([project("project-1")])])
+    team_id = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
-    items = discover_suggestions(client, settings={"suggestion_team_scope": "ENG, team-1"})
+    items = discover_suggestions(client, settings={"suggestion_team_scope": f"ENG, {team_id}"})
 
     assert [item["id"] for item in items] == ["project-1"]
     assert client.calls[2][1]["filter"]["accessibleTeams"] == {
-        "some": {"or": [{"key": {"in": ["ENG", "team-1"]}}, {"id": {"in": ["ENG", "team-1"]}}]}
+        "some": {"or": [{"key": {"in": ["ENG"]}}, {"id": {"in": [team_id]}}]}
     }
+
+
+def test_team_key_scope_never_reaches_the_uuid_only_id_comparator():
+    client = Client([page([])], [project_page([project("project-1")])])
+
+    discover_suggestions(client, settings={"suggestion_team_scope": "ENG"})
+
+    assert client.calls[2][1]["filter"]["accessibleTeams"] == {"some": {"key": {"in": ["ENG"]}}}
+
+
+def test_team_id_scope_uses_only_the_id_comparator():
+    client = Client([page([])], [project_page([project("project-1")])])
+    team_id = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+    discover_suggestions(client, settings={"suggestion_team_scope": team_id})
+
+    assert client.calls[2][1]["filter"]["accessibleTeams"] == {"some": {"id": {"in": [team_id]}}}
 
 
 def test_no_team_scope_leaves_the_lead_project_request_unrestricted():

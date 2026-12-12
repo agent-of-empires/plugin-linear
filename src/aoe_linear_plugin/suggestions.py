@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,6 +25,13 @@ DEFAULT_PROJECT_STATUSES = ["Planned"]
 # A project status has a name the workspace can change and a lifecycle type it cannot, so a
 # configured status that names a type keeps matching a renamed status of that type.
 PROJECT_STATUS_TYPES = frozenset({"backlog", "planned", "started", "paused", "completed", "canceled"})
+
+# Linear's ID comparator accepts only canonical UUIDs. A team key such as `ENG` in that
+# comparator makes the entire filter fail argument validation, so classify scope values by shape.
+TEAM_ID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
 
 ISSUES_QUERY = """query AssignedSuggestionIssues($after: String, $filter: IssueFilter!) {
       issues(first: 100, after: $after, filter: $filter) {
@@ -261,9 +269,20 @@ def _project_suggestion(project: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _team_filter(scope: set[str]) -> dict[str, Any]:
-    """Match a project with any associated team in scope, so paging cannot hide a match."""
+    """Match a project with any associated team in scope, so paging cannot hide a match.
+
+    Linear's id comparator accepts UUIDs only, so a configured team key must never be sent to
+    it. Split by shape: keys use the string comparator and UUIDs use the id comparator.
+    """
     values = sorted(scope)
-    return {"some": {"or": [{"key": {"in": values}}, {"id": {"in": values}}]}}
+    ids = [value for value in values if TEAM_ID.fullmatch(value)]
+    keys = [value for value in values if not TEAM_ID.fullmatch(value)]
+    clauses: list[dict[str, Any]] = []
+    if keys:
+        clauses.append({"key": {"in": keys}})
+    if ids:
+        clauses.append({"id": {"in": ids}})
+    return {"some": clauses[0] if len(clauses) == 1 else {"or": clauses}}
 
 
 def _project_status_filter(statuses: Iterable[str]) -> dict[str, Any]:
