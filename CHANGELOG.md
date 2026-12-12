@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.3](https://github.com/agent-of-empires/plugin-linear/compare/v0.5.2...v0.5.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **suggestions:** give groups that share a name one key each ([#63](https://github.com/agent-of-empires/plugin-linear/issues/63)) ([cdc6cde](https://github.com/agent-of-empires/plugin-linear/commit/cdc6cde42dcd62b1739b46a871914fe7301cf968))
+* **suggestions:** split team keys from UUID filters ([#61](https://github.com/agent-of-empires/plugin-linear/issues/61)) ([2c70823](https://github.com/agent-of-empires/plugin-linear/commit/2c70823dfbd4884bada7dbf18eaf52c71a5873b1)), closes [#60](https://github.com/agent-of-empires/plugin-linear/issues/60)
+
 ## [0.5.2](https://github.com/agent-of-empires/plugin-linear/compare/v0.5.1...v0.5.2) (2026-12-08)
 
 
