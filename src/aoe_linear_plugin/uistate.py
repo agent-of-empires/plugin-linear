@@ -35,9 +35,9 @@ _WORKFLOW_LABELS = {
     "canceled": "Canceled",
 }
 
-# The session row shows one workflow-state mark and nothing else. The host draws a badge item's
-# `text` in the TUI and only paints `icon` names in the web dashboard, so a single character is
-# the one status mark both surfaces render.
+# The session row shows one workflow-state mark and nothing else. A badge item carries the
+# workflow `icon` the web dashboard paints and a single-character `text` the terminal row draws,
+# like the GitHub plugin's PR chip, so both surfaces mark the row and link to the issue.
 _STATE_GLYPH = {
     "backlog": "◌",
     "unstarted": "○",
@@ -72,8 +72,11 @@ def _status_tooltip(state: dict[str, Any], issue: dict[str, Any]) -> str:
     else:
         state_type = state.get("type")
         status = _WORKFLOW_LABELS.get(state_type, "Open") if isinstance(state_type, str) else "Open"
+    # The badge is a link, so the tooltip names the issue it opens before its state and title.
+    identifier = issue.get("identifier")
+    head = f"{identifier} · {status}" if isinstance(identifier, str) and identifier else status
     title = issue.get("title")
-    return f"{status} · {title}" if isinstance(title, str) and title else status
+    return f"{head} · {title}" if isinstance(title, str) and title else head
 
 
 def _rank(issue: dict[str, Any]) -> int:
@@ -382,11 +385,12 @@ def _session_ui(
     badge_items: list[dict[str, Any]] = []
     if current:
         state = _state(current)
-        # The badge shows one workflow glyph, tinted by that state only: tinting it by priority
+        # The badge shows one workflow mark, tinted by that state only: tinting it by priority
         # or cache staleness made the mark read as a different state than the one it paints.
-        _, tone, _ = _state_visual(current)
+        icon, tone, _ = _state_visual(current)
         badge_items.append(
             {
+                "icon": icon,
                 "text": _state_glyph(state),
                 "tone": tone,
                 "href": current.get("url"),
