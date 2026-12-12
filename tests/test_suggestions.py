@@ -170,6 +170,42 @@ def test_groups_that_share_a_name_still_get_one_mapping_key_each():
     }
 
 
+def test_a_generated_key_never_takes_a_name_another_group_already_holds():
+    literal = {
+        **issue("ENG-3"),
+        "team": {"id": "team-3", "key": "OPS", "name": "Ops"},
+        "project": {"id": "project-3", "name": "Mobile (project-1)"},
+    }
+    same_name = {
+        **issue("PRD-1"),
+        "team": {"id": "team-2", "key": "PRD", "name": "Product"},
+        "project": {"id": "project-2", "name": "Mobile"},
+    }
+
+    items = discover_suggestions(Client([page([issue(), same_name, literal])]))
+
+    # The literal name is reserved before any suffix is handed out, so the group that
+    # would otherwise be "Mobile (project-1)" moves aside instead of joining it.
+    keys = sorted(item["mapping_key"] for item in items)
+    assert keys == ["Mobile (project-1 1)", "Mobile (project-1)", "Mobile (project-2)"]
+
+
+def test_a_long_group_name_is_cut_so_the_distinguishing_id_survives():
+    name = "é" * 200
+    other = {
+        **issue("PRD-1"),
+        "team": {"id": "team-2", "key": "PRD", "name": "Product"},
+        "project": {"id": "project-2", "name": name},
+    }
+
+    items = discover_suggestions(Client([page([{**issue(), "project": {"id": "project-1", "name": name}}, other])]))
+
+    keys = sorted(item["mapping_key"] for item in items)
+    assert keys[0] != keys[1]
+    assert all(len(key.encode("utf-8")) <= 256 for key in keys)
+    assert all(key.endswith(")") for key in keys)
+
+
 def test_a_shared_key_keeps_an_issue_and_its_own_project_on_one_mapping():
     same_name = {
         **issue("PRD-1"),

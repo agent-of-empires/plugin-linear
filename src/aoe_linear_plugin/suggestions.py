@@ -14,6 +14,8 @@ from aoe_linear_plugin.errors import LinearError, LinearGraphQLError, LinearRate
 
 MAX_ITEMS = 500
 CRITERION = "assigned_up_next"
+# The host rejects a longer mapping key, which is also the group heading a user reads.
+MAX_KEY_BYTES = 256
 
 # The queue is the work a session would start next. It covers the workflow states an issue passes
 # through before it is done (triage, backlog, in progress, and verification) and the projects a
@@ -153,7 +155,7 @@ def _group_key(*names: Any) -> str | None:
     """
     for name in names:
         if isinstance(name, str) and name.strip():
-            return _bounded(name.strip(), 256)
+            return _bounded(name.strip(), MAX_KEY_BYTES)
     return None
 
 
@@ -163,9 +165,9 @@ def _disambiguate_mapping_keys(items: list[dict[str, Any]]) -> None:
     The host stores the user's project mapping per key, so two groups that happen to
     share a readable name, such as one project name per team, would share one mapping
     and a session started from either could open in the other's repository. A key one
-    group holds is left as it is; a shared key gains the group's stable id, which is
-    the same for an issue inside a project and for that project's own suggestion, so
-    the two stay linked to one mapping.
+    group holds is left as it is. A key several groups hold is replaced by the name
+    plus the group's stable id, which an issue inside a project and that project's own
+    suggestion share, so the two stay linked to one mapping.
     """
     owners: dict[str, set[str]] = {}
     for item in items:
@@ -173,11 +175,35 @@ def _disambiguate_mapping_keys(items: list[dict[str, Any]]) -> None:
         group = item.get("_group_id")
         if isinstance(key, str) and isinstance(group, str):
             owners.setdefault(key, set()).add(group)
+    # A key one group holds is reserved first, so a generated key can never take it.
+    taken = {key for key, groups in owners.items() if len(groups) == 1}
+    assigned: dict[tuple[str, str], str] = {}
+    for key in sorted(key for key, groups in owners.items() if len(groups) > 1):
+        for group in sorted(owners[key]):
+            assigned[key, group] = _unique_mapping_key(key, group, taken)
+            taken.add(assigned[key, group])
     for item in items:
         key = item.get("mapping_key")
         group = item.get("_group_id")
-        if isinstance(key, str) and isinstance(group, str) and len(owners[key]) > 1:
-            item["mapping_key"] = _bounded(f"{key} ({group})", 256)
+        if isinstance(key, str) and isinstance(group, str) and (key, group) in assigned:
+            item["mapping_key"] = assigned[key, group]
+
+
+def _unique_mapping_key(name: str, group: str, taken: set[str]) -> str:
+    """The name plus a stable id, cut so the id survives and no other key holds it.
+
+    The id is what tells two same-named groups apart, so it is appended after the name
+    is cut to fit, never cut with it. A name that a generated key would collide with is
+    already in ``taken``, and the id plus a counter keeps the result distinct from it.
+    """
+    attempt = 0
+    while True:
+        marker = f" ({group})" if attempt == 0 else f" ({group} {attempt})"
+        room = max(0, MAX_KEY_BYTES - len(marker.encode("utf-8")))
+        candidate = f"{_bounded(name, room)}{marker}"
+        if candidate not in taken:
+            return candidate
+        attempt += 1
 
 
 def _suggestion(issue: dict[str, Any]) -> dict[str, Any] | None:
