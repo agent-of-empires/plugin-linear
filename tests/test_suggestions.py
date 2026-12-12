@@ -122,7 +122,7 @@ def test_discovery_exposes_mapping_key_and_template_variables_without_embedding_
     assert item["source_ref"] == "ENG-1"
     assert item["criterion"] == "assigned_up_next"
     assert item["source_url"] == "https://linear.app/acme/issue/eng-1/improve-sync"
-    assert item["mapping_key"] == "Mobile"
+    assert item["mapping_key"] == "project-1"
     assert item["variables"] == {
         "identifier": "ENG-1",
         "title": "Improve sync",
@@ -142,18 +142,16 @@ def test_discovery_exposes_mapping_key_and_template_variables_without_embedding_
     }
 
 
-def test_a_group_keys_off_the_project_name_and_falls_back_to_the_team():
+def test_a_group_keys_off_its_project_id_and_falls_back_to_the_team_id():
     client = Client([page([issue(), {**issue("ENG-2"), "project": None}])])
 
     items = discover_suggestions(client)
 
-    assert items[0]["mapping_key"] == "Mobile"
-    assert items[1]["mapping_key"] == "Engineering"
-    # The stable group id is discovery's own bookkeeping, not an item field the host reads.
-    assert all("_group_id" not in item for item in items)
+    assert items[0]["mapping_key"] == "project-1"
+    assert items[1]["mapping_key"] == "team-1"
 
 
-def test_groups_that_share_a_name_still_get_one_mapping_key_each():
+def test_two_projects_with_the_same_name_get_one_key_each():
     same_name = {
         **issue("PRD-1"),
         "team": {"id": "team-2", "key": "PRD", "name": "Product"},
@@ -163,47 +161,29 @@ def test_groups_that_share_a_name_still_get_one_mapping_key_each():
     items = discover_suggestions(Client([page([issue(), same_name])]))
 
     # One key per Linear group: sharing one would share one repository mapping, and a
-    # session started from either group could open in the other's project.
+    # session started from either group could open in the others project.
     assert {item["id"]: item["mapping_key"] for item in items} == {
-        "eng-1": "Mobile (project-1)",
-        "prd-1": "Mobile (project-2)",
+        "eng-1": "project-1",
+        "prd-1": "project-2",
     }
 
 
-def test_a_generated_key_never_takes_a_name_another_group_already_holds():
-    literal = {
-        **issue("ENG-3"),
-        "team": {"id": "team-3", "key": "OPS", "name": "Ops"},
-        "project": {"id": "project-3", "name": "Mobile (project-1)"},
-    }
-    same_name = {
-        **issue("PRD-1"),
-        "team": {"id": "team-2", "key": "PRD", "name": "Product"},
-        "project": {"id": "project-2", "name": "Mobile"},
-    }
+def test_a_key_survives_a_rename_and_a_change_in_which_groups_are_eligible():
+    renamed = {**issue(), "project": {"id": "project-1", "name": "Mobile relaunch"}}
+    other = {**issue("PRD-1"), "project": {"id": "project-2", "name": "Mobile"}}
 
-    items = discover_suggestions(Client([page([issue(), same_name, literal])]))
+    # The host stores a mapping per key and keeps it across refreshes, so the key must not
+    # follow the current name or the groups published in one snapshot: a group that
+    # disappears and returns later would otherwise inherit the others repository.
+    alone = discover_suggestions(Client([page([issue()])]))
+    renamed_alone = discover_suggestions(Client([page([renamed])]))
+    both = discover_suggestions(Client([page([issue(), other])]))
+    other_alone = discover_suggestions(Client([page([{**other, "project": {"id": "project-2", "name": "Renamed"}}])]))
 
-    # The literal name is reserved before any suffix is handed out, so the group that
-    # would otherwise be "Mobile (project-1)" moves aside instead of joining it.
-    keys = sorted(item["mapping_key"] for item in items)
-    assert keys == ["Mobile (project-1 1)", "Mobile (project-1)", "Mobile (project-2)"]
-
-
-def test_a_long_group_name_is_cut_so_the_distinguishing_id_survives():
-    name = "é" * 200
-    other = {
-        **issue("PRD-1"),
-        "team": {"id": "team-2", "key": "PRD", "name": "Product"},
-        "project": {"id": "project-2", "name": name},
-    }
-
-    items = discover_suggestions(Client([page([{**issue(), "project": {"id": "project-1", "name": name}}, other])]))
-
-    keys = sorted(item["mapping_key"] for item in items)
-    assert keys[0] != keys[1]
-    assert all(len(key.encode("utf-8")) <= 256 for key in keys)
-    assert all(key.endswith(")") for key in keys)
+    assert [item["mapping_key"] for item in alone] == ["project-1"]
+    assert [item["mapping_key"] for item in renamed_alone] == ["project-1"]
+    assert {item["id"]: item["mapping_key"] for item in both} == {"eng-1": "project-1", "prd-1": "project-2"}
+    assert [item["mapping_key"] for item in other_alone] == ["project-2"]
 
 
 def test_a_shared_key_keeps_an_issue_and_its_own_project_on_one_mapping():
@@ -217,8 +197,8 @@ def test_a_shared_key_keeps_an_issue_and_its_own_project_on_one_mapping():
     items = discover_suggestions(client)
 
     keys = {item["id"]: item["mapping_key"] for item in items}
-    assert keys["eng-1"] == keys["project-1"] == "Mobile (project-1)"
-    assert keys["prd-1"] == "Mobile (project-2)"
+    assert keys["eng-1"] == keys["project-1"] == "project-1"
+    assert keys["prd-1"] == "project-2"
 
 
 def test_all_pages_are_fetched_then_closed_unassigned_and_out_of_scope_items_retracted():
@@ -314,7 +294,7 @@ def test_projects_you_lead_in_the_configured_statuses_are_suggested():
     assert [item["id"] for item in items] == ["eng-1", "project-1", "project-2"]
     lead = next(item for item in items if item["id"] == "project-1")
     assert lead["reason"] == "You lead this project · Planned"
-    assert lead["mapping_key"] == "Mobile relaunch"
+    assert lead["mapping_key"] == "project-1"
     assert lead["source_url"] == "https://linear.app/acme/project/mobile-relaunch-project-1"
     assert lead["variables"]["project"] == "Mobile relaunch"
     assert "Ship the relaunch." not in lead["draft"]["prompt"]
@@ -399,7 +379,7 @@ def test_configured_workflow_names_and_project_filters_are_exact():
         },
     )
     assert [item["id"] for item in items] == ["eng-2"]
-    assert items[0]["mapping_key"] == "Mobile"
+    assert items[0]["mapping_key"] == "project-1"
     assert client.calls[1][1]["filter"]["state"] == {
         "name": {"in": ["Todo"]},
         "type": {"nin": ["completed", "canceled"]},
