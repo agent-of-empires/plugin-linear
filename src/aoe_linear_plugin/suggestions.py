@@ -14,6 +14,9 @@ from aoe_linear_plugin.errors import LinearError, LinearGraphQLError, LinearRate
 
 MAX_ITEMS = 500
 CRITERION = "assigned_up_next"
+# The host rejects a longer mapping key. A Linear id is a UUID, so this only bounds a
+# malformed one.
+MAX_KEY_BYTES = 256
 
 # The queue is the work a session would start next. It covers the workflow states an issue passes
 # through before it is done (triage, backlog, in progress, and verification) and the projects a
@@ -144,16 +147,19 @@ def _pages(
         after = cursor
 
 
-def _group_key(*names: Any) -> str | None:
-    """The human-readable key AoE groups and maps this suggestion's session under.
+def _mapping_key(*ids: Any) -> str | None:
+    """The stable Linear id AoE groups and maps this suggestion's session under.
 
-    The host shows the key as the suggestion group's heading, so a Linear project name
-    (or, for an issue without a project, its team name) reads better than an opaque UUID.
-    A missing name falls back to the next candidate, and the last is the stable id.
+    The host stores the user's project mapping per key, so the key must name the same
+    Linear group for as long as that group exists. A readable name changes when the
+    group is renamed, and passes to a same-named group once this one stops being
+    eligible, which would open a session in the other group's repository. The group's
+    own id has neither problem, so it is the key; the first id present wins, which is
+    the project for an issue inside one and the team otherwise.
     """
-    for name in names:
-        if isinstance(name, str) and name.strip():
-            return _bounded(name.strip(), 256)
+    for value in ids:
+        if isinstance(value, str) and value.strip():
+            return _bounded(value.strip(), MAX_KEY_BYTES)
     return None
 
 
@@ -186,7 +192,7 @@ def _suggestion(issue: dict[str, Any]) -> dict[str, Any] | None:
     priority = issue.get("priority")
     team_name = team.get("name") or "Linear"
     display_title = _bounded(f"{identifier}: {title}", 512)
-    mapping_key = _group_key(project_name, team.get("name"), team.get("key"), team.get("id"))
+    mapping_key = _mapping_key(project.get("id"), team.get("id"))
     return {
         "id": issue_id,
         "title": display_title,
@@ -238,7 +244,7 @@ def _project_suggestion(project: dict[str, Any]) -> dict[str, Any] | None:
     slug = project.get("slugId")
     priority = project.get("priority")
     display_title = _bounded(name, 512)
-    mapping_key = _group_key(name, project_id)
+    mapping_key = _mapping_key(project_id)
     if mapping_key is None:
         raise LinearGraphQLError("Linear returned an invalid suggestion project key.")
     return {

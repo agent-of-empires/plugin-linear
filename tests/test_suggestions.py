@@ -122,7 +122,7 @@ def test_discovery_exposes_mapping_key_and_template_variables_without_embedding_
     assert item["source_ref"] == "ENG-1"
     assert item["criterion"] == "assigned_up_next"
     assert item["source_url"] == "https://linear.app/acme/issue/eng-1/improve-sync"
-    assert item["mapping_key"] == "Mobile"
+    assert item["mapping_key"] == "project-1"
     assert item["variables"] == {
         "identifier": "ENG-1",
         "title": "Improve sync",
@@ -142,13 +142,63 @@ def test_discovery_exposes_mapping_key_and_template_variables_without_embedding_
     }
 
 
-def test_a_group_keys_off_the_project_name_and_falls_back_to_the_team():
+def test_a_group_keys_off_its_project_id_and_falls_back_to_the_team_id():
     client = Client([page([issue(), {**issue("ENG-2"), "project": None}])])
 
     items = discover_suggestions(client)
 
-    assert items[0]["mapping_key"] == "Mobile"
-    assert items[1]["mapping_key"] == "Engineering"
+    assert items[0]["mapping_key"] == "project-1"
+    assert items[1]["mapping_key"] == "team-1"
+
+
+def test_two_projects_with_the_same_name_get_one_key_each():
+    same_name = {
+        **issue("PRD-1"),
+        "team": {"id": "team-2", "key": "PRD", "name": "Product"},
+        "project": {"id": "project-2", "name": "Mobile"},
+    }
+
+    items = discover_suggestions(Client([page([issue(), same_name])]))
+
+    # One key per Linear group: sharing one would share one repository mapping, and a
+    # session started from either group could open in the others project.
+    assert {item["id"]: item["mapping_key"] for item in items} == {
+        "eng-1": "project-1",
+        "prd-1": "project-2",
+    }
+
+
+def test_a_key_survives_a_rename_and_a_change_in_which_groups_are_eligible():
+    renamed = {**issue(), "project": {"id": "project-1", "name": "Mobile relaunch"}}
+    other = {**issue("PRD-1"), "project": {"id": "project-2", "name": "Mobile"}}
+
+    # The host stores a mapping per key and keeps it across refreshes, so the key must not
+    # follow the current name or the groups published in one snapshot: a group that
+    # disappears and returns later would otherwise inherit the others repository.
+    alone = discover_suggestions(Client([page([issue()])]))
+    renamed_alone = discover_suggestions(Client([page([renamed])]))
+    both = discover_suggestions(Client([page([issue(), other])]))
+    other_alone = discover_suggestions(Client([page([{**other, "project": {"id": "project-2", "name": "Renamed"}}])]))
+
+    assert [item["mapping_key"] for item in alone] == ["project-1"]
+    assert [item["mapping_key"] for item in renamed_alone] == ["project-1"]
+    assert {item["id"]: item["mapping_key"] for item in both} == {"eng-1": "project-1", "prd-1": "project-2"}
+    assert [item["mapping_key"] for item in other_alone] == ["project-2"]
+
+
+def test_a_shared_key_keeps_an_issue_and_its_own_project_on_one_mapping():
+    same_name = {
+        **issue("PRD-1"),
+        "team": {"id": "team-2", "key": "PRD", "name": "Product"},
+        "project": {"id": "project-2", "name": "Mobile"},
+    }
+    client = Client([page([issue(), same_name])], [project_page([project("project-1", name="Mobile")])])
+
+    items = discover_suggestions(client)
+
+    keys = {item["id"]: item["mapping_key"] for item in items}
+    assert keys["eng-1"] == keys["project-1"] == "project-1"
+    assert keys["prd-1"] == "project-2"
 
 
 def test_all_pages_are_fetched_then_closed_unassigned_and_out_of_scope_items_retracted():
@@ -244,7 +294,7 @@ def test_projects_you_lead_in_the_configured_statuses_are_suggested():
     assert [item["id"] for item in items] == ["eng-1", "project-1", "project-2"]
     lead = next(item for item in items if item["id"] == "project-1")
     assert lead["reason"] == "You lead this project · Planned"
-    assert lead["mapping_key"] == "Mobile relaunch"
+    assert lead["mapping_key"] == "project-1"
     assert lead["source_url"] == "https://linear.app/acme/project/mobile-relaunch-project-1"
     assert lead["variables"]["project"] == "Mobile relaunch"
     assert "Ship the relaunch." not in lead["draft"]["prompt"]
@@ -329,7 +379,7 @@ def test_configured_workflow_names_and_project_filters_are_exact():
         },
     )
     assert [item["id"] for item in items] == ["eng-2"]
-    assert items[0]["mapping_key"] == "Mobile"
+    assert items[0]["mapping_key"] == "project-1"
     assert client.calls[1][1]["filter"]["state"] == {
         "name": {"in": ["Todo"]},
         "type": {"nin": ["completed", "canceled"]},

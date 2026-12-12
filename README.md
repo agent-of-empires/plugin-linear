@@ -63,7 +63,7 @@ Linear is an issue tracker, not a source-control or CI provider. This plugin rep
 - **Suggestion workflow states**: comma-separated exact Linear state names; defaults to `Triage, Todo, Up Next, In Progress, Testing`.
 - **Suggestion project statuses**: comma-separated Linear project status names or lifecycle types whose projects you lead qualify; defaults to `Planned`. A status name that matches a lifecycle type (such as `planned`) also matches a renamed status of that type.
 - **Suggestion teams/projects**: optional comma-separated exact Linear team keys/IDs and project names/IDs; empty means no additional scope restriction. The team scope applies to project suggestions through the project's associated teams.
-- **Suggestion project mapping**: map the Linear project name (or team name for an issue without a project) to registered AoE projects in Settings › Suggestions. The key is the project name, not its ID, so renaming a project or team in Linear needs a new mapping. Existing plugin-specific `suggestion_project_mappings` settings are no longer read and must be recreated in the host.
+- **Suggestion project mapping**: map a Linear project (or the team of an issue without a project) to registered AoE projects in Settings › Suggestions. The key is the Linear ID, so a rename keeps the mapping and two groups with the same name stay apart; Settings shows the ID rather than the name. Mappings saved under the old name key are not used, so link each repository once more. Existing plugin-specific `suggestion_project_mappings` settings are no longer read and must be recreated in the host.
 
 Settings writes reach the running worker as the host's `plugin.settings.changed` notification, so a change applies on the next poll without restarting the worker.
 
