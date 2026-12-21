@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/agent-of-empires/plugin-linear/compare/v0.6.0...v0.7.0) (2026-12-21)
+
+
+### Features
+
+* **auth:** resolve the Linear token from the Linear CLI ([#67](https://github.com/agent-of-empires/plugin-linear/issues/67)) ([071a7e0](https://github.com/agent-of-empires/plugin-linear/commit/071a7e0f0f8ee4cea00c0f16ba3b3a14cf0b91f2))
+
 ## [0.6.0](https://github.com/agent-of-empires/plugin-linear/compare/v0.5.3...v0.6.0) (2026-12-12)
 
 
