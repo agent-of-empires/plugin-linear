@@ -3,34 +3,68 @@
 A token is found once per refresh, in a fixed order:
 
 1. ``LINEAR_API_KEY`` / ``LINEAR_TOKEN`` in the environment.
-2. A token file: ``LINEAR_API_KEY_FILE`` when set, else ``~/.config/linear/api_key``.
+2. The installed Linear CLI's ``Authorization`` header: ``linear auth token
+   --header``, run non-interactively with a timeout. Its value works for both a
+   personal API key and a Bearer OAuth token. A missing, blank, failing, or
+   timed-out CLI falls through to the file.
+3. A token file: ``LINEAR_API_KEY_FILE`` when set, else ``~/.config/linear/api_key``.
 
-The file is not a convenience. AoE fixes the daemon's environment when the
-daemon starts and hands that copy to every plugin worker, so a worker inherits
-the environment of whatever shell launched AoE, once. When that shell is an SSH
-session, a platform credential store that needs interaction cannot be read at
-all: on macOS ``security find-generic-password -w`` fails with
+A credential Linear rejects (401/403) is remembered in memory and skipped by
+later resolves when a lower-priority source is available.
+
+The CLI and file are not conveniences. AoE fixes the daemon's environment when
+the daemon starts and hands that copy to every plugin worker, so a worker
+inherits the environment of whatever shell launched AoE, once. When that shell
+is an SSH session, a platform credential store that needs interaction cannot be
+read at all: on macOS ``security find-generic-password -w`` fails with
 ``errSecInteractionNotAllowed`` and prints nothing, so the daemon starts with
 no token and every worker after it inherits the absence, with no way to correct
-it short of restarting the daemon. Reading a file the user owns is the same
-answer ``gh auth token`` gives from ``~/.config/gh/hosts.yml``, and it is read
-on every refresh, so a rejected file-backed key can be replaced without a
-restart. A key taken from the environment cannot be: the daemon fixes its
-environment when it starts.
+it short of restarting the daemon. Asking the Linear CLI and reading a file the
+user owns are the same answer ``gh auth token`` gives from
+``~/.config/gh/hosts.yml``, and both are read on every refresh, so a rejected
+key can be replaced or re-authenticated without a restart. A key taken from the
+environment cannot be: the daemon fixes its environment when it starts.
 
-The plugin still never writes, caches, or logs a token: the file is read and the
-result is held only for the request that needed it.
+The plugin still never writes, caches, or logs a token: the CLI output is only
+parsed, the file is read, and the result is held only for the request that
+needed it.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
+import threading
 from collections.abc import Mapping
 from pathlib import Path
+from subprocess import DEVNULL, CompletedProcess, TimeoutExpired, run
 
 TOKEN_ENV_VARS = ("LINEAR_API_KEY", "LINEAR_TOKEN")
 KEY_FILE_ENV_VAR = "LINEAR_API_KEY_FILE"
 DEFAULT_KEY_FILE = "~/.config/linear/api_key"
+CLI_TIMEOUT_SECONDS = 5.0
+
+_rejected_lock = threading.Lock()
+_rejected_tokens: set[str] = set()
+
+
+def token_fingerprint(token: str) -> str:
+    """Return a stable, non-secret identifier for a credential."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def note_auth_rejected(token: str) -> None:
+    """Remember that Linear rejected a credential so later resolves can try the next source."""
+    with _rejected_lock:
+        _rejected_tokens.add(token_fingerprint(token))
+
+
+def _is_rejected(token: str) -> bool:
+    fingerprint = token_fingerprint(token)
+    with _rejected_lock:
+        return fingerprint in _rejected_tokens
+
+
 # A token is a single short line, so the head of the file is enough to find it
 # and a mistake such as a binary blob at that path stays cheap to read.
 _MAX_HEAD_BYTES = 4096
@@ -86,15 +120,83 @@ def _read_token_file(path: Path) -> str | None:
     return None
 
 
+def _run_linear_cli() -> CompletedProcess[bytes]:
+    """Run ``linear auth token --header`` without a terminal so it cannot prompt."""
+    return run(
+        ["linear", "auth", "token", "--header"],
+        stdin=DEVNULL,
+        capture_output=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
+def _parse_authorization_header(output: str) -> str | None:
+    """Extract a printable ASCII Authorization value, or None when malformed."""
+    for line in output.splitlines():
+        cleaned = _clean(line)
+        if cleaned is None:
+            continue
+        name, separator, value = cleaned.partition(":")
+        if not separator or name.strip().lower() != "authorization":
+            return None
+        token = _clean(value)
+        if token is None or not token.isascii() or not token.isprintable():
+            return None
+        return token
+    return None
+
+
+def _linear_cli_token() -> str | None:
+    """Return the installed Linear CLI's token, or None when it is unavailable.
+
+    The CLI prints an ``Authorization: <value>`` header for both personal API
+    keys and OAuth access tokens; the value is what the client sends. A missing
+    binary, timeout, non-zero exit, undecodable output, or malformed output all
+    count as no token so resolution can fall through to the file. Output is
+    parsed only, never logged.
+    """
+    try:
+        result = _run_linear_cli()
+    except (OSError, TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        output = result.stdout.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    return _parse_authorization_header(output)
+
+
 def resolve_token(env: Mapping[str, str] | None = None) -> str | None:
-    """Return a personal API key; LINEAR_TOKEN is an alias, not an OAuth token."""
+    """Return the Linear token; LINEAR_TOKEN is an alternate env var name.
+
+    A credential that Linear rejected in this worker is skipped when a later
+    source can supply a usable token, so a file-backed operator recovers after
+    one failed refresh without restarting. When no alternative remains, the
+    first candidate is returned so the caller still reports the rejection.
+    """
     source = os.environ if env is None else env
+    rejected: list[str] = []
     for key in TOKEN_ENV_VARS:
         token = _clean(source.get(key))
-        if token is not None:
+        if token is None:
+            continue
+        if not _is_rejected(token):
             return token
+        rejected.append(token)
+    token = _linear_cli_token()
+    if token is not None:
+        if not _is_rejected(token):
+            return token
+        rejected.append(token)
     try:
-        path = token_file(source)
+        file_token = _read_token_file(token_file(source))
     except RuntimeError:
-        return None
-    return _read_token_file(path)
+        file_token = None
+    if file_token is not None:
+        if not _is_rejected(file_token):
+            return file_token
+        rejected.append(file_token)
+    return rejected[0] if rejected else None

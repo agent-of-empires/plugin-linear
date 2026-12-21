@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from aoe_linear_plugin.auth import note_auth_rejected, token_fingerprint
 from aoe_linear_plugin.errors import LinearAuthError, LinearGraphQLError, LinearNetworkError, LinearRateLimitError
 
 API_URL = "https://api.linear.app/graphql"
@@ -26,27 +27,34 @@ ISSUE_FIELDS = """
   comments(last: 10) { nodes { id body user { name } } }
 """
 
-# Linear rate limits are per credential, not per caller: every surface (session refresh,
-# suggestion polling, status) shares the reset Linear advertised.
+# Linear rate limits are per credential, not per caller: the surfaces sharing a token
+# share its reset, while a CLI credential switch must not inherit the old token's pause.
 _cooldown_lock = threading.Lock()
-_cooldown = {"until": 0.0}
+_cooldown: dict[str, float] = {}
 
 
-def rate_limit_cooldown() -> float:
-    """Seconds left before Linear accepts requests again."""
+def _cooldown_key(token: str | None) -> str:
+    return "" if token is None else token_fingerprint(token)
+
+
+def rate_limit_cooldown(token: str | None = None) -> float:
+    """Seconds left before Linear accepts requests again for this credential."""
+    keys = [""] if token is None else [_cooldown_key(token), ""]
     with _cooldown_lock:
-        return max(0.0, _cooldown["until"] - time.monotonic())
+        hoists = [_cooldown.get(key, 0.0) for key in keys]
+    return max(0.0, max(hoists) - time.monotonic())
 
 
-def note_rate_limit(retry_after: float | None) -> None:
+def note_rate_limit(retry_after: float | None, token: str | None = None) -> None:
     """Remember Linear's reset time so later polls do not spend requests on a limited key."""
+    key = _cooldown_key(token)
     until = time.monotonic() + (retry_after if retry_after is not None else 60.0)
     with _cooldown_lock:
-        _cooldown["until"] = max(_cooldown["until"], until)
+        _cooldown[key] = max(_cooldown.get(key, 0.0), until)
 
 
 class LinearClient:
-    """Linear GraphQL transport with personal API key auth and bounded timeouts."""
+    """Linear GraphQL transport with token auth and bounded timeouts."""
 
     def __init__(
         self,
@@ -55,6 +63,7 @@ class LinearClient:
         transport: httpx.BaseTransport | None = None,
         timeout: float = 15.0,
     ) -> None:
+        self._token = token
         self._client = httpx.Client(
             transport=transport,
             timeout=httpx.Timeout(timeout, connect=min(timeout, 5.0)),
@@ -77,21 +86,26 @@ class LinearClient:
         except httpx.HTTPError as exc:
             raise LinearNetworkError("Could not reach Linear. Check network connectivity.") from exc
         if response.status_code in (401, 403):
+            note_auth_rejected(self._token)
             raise LinearAuthError(
-                "Linear rejected the API key. A key in LINEAR_API_KEY_FILE or ~/.config/linear/api_key is read "
-                "again on the next refresh; a key taken from the environment changes only when the daemon "
-                "is restarted with the new value."
+                "Linear rejected the API key. A key from `linear auth token`, LINEAR_API_KEY_FILE, or "
+                "~/.config/linear/api_key is read again on the next refresh; a key taken from the environment "
+                "changes only when the daemon is restarted with the new value."
             )
         if response.status_code == 429:
             retry_after = _rate_limit_delay(response.headers)
-            note_rate_limit(retry_after)
+            note_rate_limit(retry_after, self._token)
             raise LinearRateLimitError(
                 "Linear rate limit reached; cached issue data is being shown.",
                 retry_after=retry_after,
             )
         if response.status_code >= 500:
             raise LinearNetworkError(f"Linear returned HTTP {response.status_code}; retry later.")
-        return _graphql_response_data(response)
+        try:
+            return _graphql_response_data(response)
+        except LinearRateLimitError as exc:
+            note_rate_limit(exc.retry_after, self._token)
+            raise
 
     def issue_by_identifier(self, identifier: str) -> dict[str, Any] | None:
         query = f"query IssueByIdentifier($id: String!) {{ issue(id: $id) {{{ISSUE_FIELDS}}} }}"
@@ -181,7 +195,6 @@ def _graphql_error(errors: Any, headers: httpx.Headers) -> LinearGraphQLError | 
         extensions = error.get("extensions")
         if isinstance(extensions, dict) and extensions.get("code") == "RATELIMITED":
             delay = _rate_limit_delay(headers)
-            note_rate_limit(delay)
             return LinearRateLimitError(
                 "Linear rate limit reached; cached issue data is being shown.",
                 retry_after=delay,

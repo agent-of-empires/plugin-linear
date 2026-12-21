@@ -155,6 +155,7 @@ class Runtime:
         sessions = self.sessions() if sessions is None else sessions
         if sessions is None or self.stopped:
             return
+        previous = self.snapshot
         self.snapshot = refresh_data.build_snapshot(
             sessions,
             ignore_submodules=self.ignore_submodules,
@@ -165,12 +166,21 @@ class Runtime:
             # cannot settle the re-enablement requirement the way a discovered build does.
             self.suggestion_rebuild_pending = False
         coverage = self._coverage()
-        if self.published_coverage is not None and coverage not in {
-            self.published_coverage,
-            self.discarded_coverage,
-        }:
-            # The queue was built for a different set of sessions, so leaving it in place would
-            # keep suggesting work that now has a session, or hide work whose session ended.
+        credential_changed = (
+            isinstance(previous, dict)
+            and previous.get("credential") is not None
+            and previous.get("credential") != self.snapshot.get("credential")
+        )
+        if credential_changed or (
+            self.published_coverage is not None
+            and coverage
+            not in {
+                self.published_coverage,
+                self.discarded_coverage,
+            }
+        ):
+            # The queue was built for a different identity or session coverage, so leaving it
+            # in place would mix viewers or keep suggesting work whose session ended.
             self.suggestion_refresh_due = True
         self._push()
         active = {item.get("session_id") for item in self.snapshot.get("sessions", [])}
@@ -299,19 +309,24 @@ class Runtime:
 
     def _discover_suggestions(self, settings: dict[str, Any], covered: set[str], session_ids: list[str]) -> None:
         """Run the paging requests off the loop thread and hand the outcome back."""
+        credential: list[str] = []
         try:
             outcome: dict[str, Any] = {
-                "items": suggestion_data.build_suggestions(settings, session_identifiers=covered)
+                "items": suggestion_data.build_suggestions(
+                    settings, session_identifiers=covered, credential_out=credential
+                )
             }
         except (LinearError, ValueError, TypeError) as exc:
             outcome = {"message": str(exc)}
         except Exception:  # noqa: BLE001  one discovery crash must not end the worker.
             sys.stderr.write("Linear suggestion refresh failed unexpectedly.\n")
             outcome = {"message": "Linear suggestion refresh failed unexpectedly."}
-        # The loop drops this result if the scope or the sessions it was built against changed.
+        # The loop drops this result if the scope, identity, or sessions it was built against changed.
         outcome["settings"] = settings
         outcome["covered"] = covered
         outcome["sessions"] = session_ids
+        if credential:
+            outcome["credential"] = credential[0]
         self.inbox.put({"method": SUGGESTIONS_DONE, "params": outcome})
 
     def _finish_suggestions(self, params: Any) -> None:
@@ -336,6 +351,15 @@ class Runtime:
             return
         items = outcome.get("items")
         if isinstance(items, list):
+            credential = outcome.get("credential")
+            snapshot_credential = self.snapshot.get("credential")
+            if isinstance(credential, str) and snapshot_credential != credential:
+                # The query used another identity's token or resumed after the snapshot switched
+                # identity, so its coverage and queue cannot be published for the current one.
+                self.refresh_due = True
+                self.suggestion_refresh_due = True
+                self.discarded_coverage = self._coverage()
+                return
             discovered = outcome.get("sessions")
             if isinstance(discovered, list) and self._host_sessions_changed(discovered):
                 # A session started or vanished while this query was paging, and the snapshot

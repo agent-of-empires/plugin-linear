@@ -16,7 +16,8 @@ from aoe_linear_plugin.errors import LinearError
 from aoe_linear_plugin.resolver import branch_is_linear, identifiers_in_text, resolve_branch, selected_issue
 
 AUTH_HINT = (
-    "Set LINEAR_API_KEY (or LINEAR_TOKEN) with Linear read access, or write the key to ~/.config/linear/api_key."
+    "Set LINEAR_API_KEY (or LINEAR_TOKEN) with Linear read access, sign in with the Linear CLI "
+    "(linear auth login), or write the key to ~/.config/linear/api_key."
 )
 
 # ``(path, branch) -> linked``. A branch can be linked only through Linear's VCS metadata, which

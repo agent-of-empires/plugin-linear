@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from aoe_linear_plugin import suggestions as suggestion_data
+from aoe_linear_plugin.auth import token_fingerprint
 from aoe_linear_plugin.client import LinearClient, note_rate_limit
 from aoe_linear_plugin.errors import LinearGraphQLError, LinearRateLimitError
 from aoe_linear_plugin.suggestions import build_suggestions, discover_suggestions
@@ -91,6 +92,22 @@ def test_suggestion_polling_stops_after_a_rate_limit_until_the_reset(monkeypatch
 
     assert len(requests) == 1
     assert 0 < error.value.retry_after <= 30
+
+
+def test_build_suggestions_reports_the_credential_used(monkeypatch) -> None:
+    monkeypatch.setenv("LINEAR_API_KEY", "token")
+
+    class ClientContext:
+        def __enter__(self):
+            return Client([page([])])
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(suggestion_data, "LinearClient", lambda _token: ClientContext())
+    credential: list[str] = []
+    build_suggestions(credential_out=credential)
+    assert credential == [token_fingerprint("token")]
 
 
 def test_paging_stops_when_session_polling_arms_the_cooldown() -> None:

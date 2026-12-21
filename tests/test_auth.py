@@ -1,14 +1,128 @@
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
-from aoe_linear_plugin.auth import resolve_token, token_file
+import httpx
+import pytest
+
+from aoe_linear_plugin import auth
+from aoe_linear_plugin.auth import CLI_TIMEOUT_SECONDS, resolve_token, token_file
+from aoe_linear_plugin.client import LinearClient
+from aoe_linear_plugin.errors import LinearAuthError
 
 
 def _key_file(tmp_path: Path, content: str) -> Path:
     path = tmp_path / "api_key"
     path.write_text(content, encoding="utf-8")
     return path
+
+
+def _completed(returncode: int = 0, stdout: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+    return subprocess.CompletedProcess(["linear", "auth", "token"], returncode, stdout=stdout, stderr=b"")
+
+
+def _stub_cli(monkeypatch, respond):
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def record(*args, **kwargs):
+        calls.append((args, kwargs))
+        return respond(*args, **kwargs)
+
+    monkeypatch.setattr(auth, "run", record)
+    return calls
+
+
+def test_cli_token_is_resolved_when_the_environment_has_none(monkeypatch) -> None:
+    calls = _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b"Authorization: cli-token\n"))
+    assert resolve_token({}) == "cli-token"
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == (["linear", "auth", "token", "--header"],)
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["timeout"] == CLI_TIMEOUT_SECONDS
+    assert kwargs["capture_output"] is True
+    assert kwargs["check"] is False
+
+
+def test_cli_bearer_header_is_preserved(monkeypatch) -> None:
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b"authorization:   Bearer oauth-token  \n"))
+    assert resolve_token({}) == "Bearer oauth-token"
+
+
+def test_cli_token_beats_the_token_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b"Authorization: cli-token\n"))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "cli-token"
+
+
+def test_environment_beats_the_cli(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    calls = _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b"Authorization: cli-token\n"))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path), "LINEAR_API_KEY": "env-token"}) == "env-token"
+    assert calls == []
+
+
+def test_non_header_cli_output_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b"cli-token\n"))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
+def test_a_blank_cli_token_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b" \n\t\n"))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
+def test_a_failing_cli_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(returncode=1, stdout=b"Authorization: cli-token\n"))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
+def test_a_missing_cli_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError
+
+    _stub_cli(monkeypatch, missing)
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
+def test_a_timed_out_cli_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+
+    def timed_out(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["linear", "auth", "token"], CLI_TIMEOUT_SECONDS)
+
+    _stub_cli(monkeypatch, timed_out)
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
+def test_undecodable_cli_output_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b"\xff\xfe"))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
+def test_non_ascii_cli_token_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout="Authorization: cli-töken\n".encode()))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
+def test_a_rejected_cli_token_falls_back_to_the_file_on_the_next_resolve(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b"Authorization: cli-token\n"))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "cli-token"
+    with (
+        LinearClient("cli-token", transport=httpx.MockTransport(lambda _: httpx.Response(401))) as client,
+        pytest.raises(LinearAuthError),
+    ):
+        client.execute("query { viewer { id } }")
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
 
 
 def test_token_file_is_read_when_the_environment_has_none(tmp_path: Path) -> None:

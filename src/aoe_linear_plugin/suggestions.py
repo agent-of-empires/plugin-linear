@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit
 
-from aoe_linear_plugin.auth import resolve_token
+from aoe_linear_plugin.auth import resolve_token, token_fingerprint
 from aoe_linear_plugin.client import LinearClient, rate_limit_cooldown
 from aoe_linear_plugin.errors import LinearError, LinearGraphQLError, LinearRateLimitError
 
@@ -77,9 +77,9 @@ def _setting_list(value: Any, default: list[str], name: str) -> list[str]:
     return sorted({part.strip() for part in value.split(",") if part.strip()}) or default
 
 
-def _refuse_while_limited() -> None:
+def _refuse_while_limited(token: str | None = None) -> None:
     """Stop before spending a request Linear is currently rejecting for this credential."""
-    remaining = rate_limit_cooldown()
+    remaining = rate_limit_cooldown(token)
     if remaining > 0:
         raise LinearRateLimitError(
             "Linear rate limit reached; suggestion refresh will retry after the reset.",
@@ -116,12 +116,14 @@ def _scoped(issue: dict[str, Any], teams: set[str], projects: set[str]) -> bool:
     )
 
 
-def _pages(
+def _pages(  # noqa: PLR0913
     client: LinearClient,
     query: str,
     variables: dict[str, Any],
     connection_key: str,
     label: str,
+    *,
+    token: str | None = None,
 ) -> list[dict[str, Any]]:
     """Collect every node of one paginated Linear connection."""
     after: str | None = None
@@ -130,7 +132,7 @@ def _pages(
     while True:
         # Session polling shares this credential, so a later page during a cooldown the other
         # surfaces established would only spend a request Linear is already rejecting.
-        _refuse_while_limited()
+        _refuse_while_limited(token)
         result = client.execute(query, {**variables, "after": after})
         connection = result.get(connection_key)
         page = connection.get("pageInfo") if isinstance(connection, dict) else None
@@ -367,6 +369,7 @@ def discover_suggestions(
     *,
     settings: dict[str, Any] | None = None,
     session_identifiers: Iterable[str] = (),
+    token: str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch eligible current-user work and return a complete, qualified snapshot.
 
@@ -407,6 +410,7 @@ def discover_suggestions(
         },
         "issues",
         "assigned-issues",
+        token=token,
     )
     project_filter: dict[str, Any] = {
         "lead": {"id": {"eq": viewer_id}},
@@ -420,6 +424,7 @@ def discover_suggestions(
         {"filter": project_filter},
         "projects",
         "lead-projects",
+        token=token,
     )
     scoped_issues = (issue for issue in assigned_issues if _scoped(issue, teams, projects))
     candidates = [
@@ -441,11 +446,19 @@ def build_suggestions(
     *,
     env: dict[str, str] | None = None,
     session_identifiers: Iterable[str] = (),
+    credential_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Use the existing daemon token configuration to build a fresh snapshot."""
     token = resolve_token(os.environ if env is None else env)
     if token is None:
         raise LinearError("Set LINEAR_API_KEY in the AoE daemon's environment and restart the daemon.")
-    _refuse_while_limited()
+    if credential_out is not None:
+        credential_out.append(token_fingerprint(token))
+    _refuse_while_limited(token)
     with LinearClient(token) as client:
-        return discover_suggestions(client, settings=settings, session_identifiers=session_identifiers)
+        return discover_suggestions(
+            client,
+            settings=settings,
+            session_identifiers=session_identifiers,
+            token=token,
+        )

@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 
 from aoe_linear_plugin import client, refresh
+from aoe_linear_plugin.auth import token_fingerprint
 from aoe_linear_plugin.uistate import ROW_BADGE_SLOT, session_payloads
 
 
@@ -321,8 +322,8 @@ def test_suggestion_rate_limit_pauses_session_polling(monkeypatch, tmp_path: Pat
         "auth": {"present": True},
     }
     monkeypatch.setattr(refresh, "_state", {"snapshot": previous, "backoff_until": 0.0})
-    # Suggestion polling hit the limit; the cooldown is shared rather than per surface.
-    monkeypatch.setitem(client._cooldown, "until", float("inf"))
+    # Suggestion polling hit the limit; the cooldown is shared for this credential.
+    client.note_rate_limit(float("inf"))
 
     snapshot = refresh.build_snapshot([{"id": "s1", "project_path": str(tmp_path)}], env={})
 
@@ -341,8 +342,8 @@ def test_refresh_stops_when_another_surface_arms_the_cooldown_mid_run(monkeypatc
 
     def fetch(_client, branch, _hints):
         fetched.append(branch)
-        # Suggestion polling hits the limit while this refresh is already under way.
-        client.note_rate_limit(30)
+        # Suggestion polling hits the limit for this token while refresh is under way.
+        client.note_rate_limit(30, token="token")
         return [], None
 
     monkeypatch.setattr(refresh, "_fetch_branch", fetch)
@@ -412,6 +413,104 @@ def test_missing_token_does_not_spend_pull_request_lookups(monkeypatch, tmp_path
 
     assert snapshot["sessions"][0]["linked"] is False
     assert snapshot["auth"]["present"] is False
+
+
+def test_rate_limit_cooldown_is_scoped_to_the_credential() -> None:
+    client.note_rate_limit(30, token="token-a")
+    assert client.rate_limit_cooldown("token-b") == 0.0
+    assert client.rate_limit_cooldown("token-a") > 0.0
+
+
+def test_credential_change_does_not_reuse_cached_issues_on_auth_failure(monkeypatch, tmp_path: Path) -> None:
+    _checkout(tmp_path, "ENG-1")
+    previous = {
+        "sessions": [
+            {
+                "session_id": "s1",
+                "issues": [{"id": "i1", "identifier": "ENG-1"}],
+                "repos": [{"path": str(tmp_path), "branch": "ENG-1", "issues": [{"id": "i1", "identifier": "ENG-1"}]}],
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        refresh,
+        "_state",
+        {"snapshot": previous, "backoff_until": 0.0, "credential": token_fingerprint("old-token")},
+    )
+
+    snapshot = refresh.build_snapshot(
+        [{"id": "s1", "project_path": str(tmp_path)}],
+        env={"LINEAR_API_KEY": "new-token"},
+        transport=httpx.MockTransport(lambda _: httpx.Response(401)),
+    )
+
+    assert snapshot["credential"] == token_fingerprint("new-token")
+    assert snapshot["sessions"][0]["issues"] == []
+    assert snapshot["sessions"][0].get("stale") is None
+    assert snapshot["sessions"][0]["repos"][0]["error"]["kind"] == "auth"
+
+
+def test_rate_limited_credential_switch_does_not_promote_old_snapshot(monkeypatch, tmp_path: Path) -> None:
+    _checkout(tmp_path, "ENG-1")
+    previous = {
+        "sessions": [
+            {
+                "session_id": "s1",
+                "issues": [{"id": "i1", "identifier": "ENG-1"}],
+                "repos": [{"path": str(tmp_path), "branch": "ENG-1", "issues": [{"id": "i1", "identifier": "ENG-1"}]}],
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        refresh,
+        "_state",
+        {"snapshot": previous, "backoff_until": 0.0, "credential": token_fingerprint("old-token")},
+    )
+    client.note_rate_limit(30, token="new-token")
+
+    first = refresh.build_snapshot(
+        [{"id": "s1", "project_path": str(tmp_path)}],
+        env={"LINEAR_API_KEY": "new-token"},
+        transport=httpx.MockTransport(lambda _: httpx.Response(500)),
+    )
+    assert first["rate_limited"] is True
+    assert first["sessions"][0]["issues"] == []
+
+    monkeypatch.setattr(client, "_cooldown", {})
+    second = refresh.build_snapshot(
+        [{"id": "s1", "project_path": str(tmp_path)}],
+        env={"LINEAR_API_KEY": "new-token"},
+        transport=httpx.MockTransport(lambda _: httpx.Response(401)),
+    )
+
+    assert second["credential"] == token_fingerprint("new-token")
+    assert second["sessions"][0]["issues"] == []
+    assert second["sessions"][0].get("stale") is None
+    assert second["sessions"][0]["repos"][0]["error"]["kind"] == "auth"
+
+
+def test_credential_change_ignores_previous_rate_limit_backoff(monkeypatch, tmp_path: Path) -> None:
+    _checkout(tmp_path, "ENG-1")
+    monkeypatch.setattr(
+        refresh,
+        "_state",
+        {"snapshot": {"sessions": []}, "backoff_until": 9999999999.0, "credential": token_fingerprint("old-token")},
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        variables = json.loads(request.content)["variables"]
+        if "branchName" in variables:
+            return httpx.Response(200, json={"data": {"issueVcsBranchSearch": {"id": "i1", "identifier": "ENG-1"}}})
+        return httpx.Response(200, json={"data": {"issue": None}})
+
+    snapshot = refresh.build_snapshot(
+        [{"id": "s1", "project_path": str(tmp_path)}],
+        env={"LINEAR_API_KEY": "new-token"},
+        transport=httpx.MockTransport(respond),
+    )
+
+    assert snapshot.get("rate_limited") is None
+    assert [issue["identifier"] for issue in snapshot["sessions"][0]["issues"]] == ["ENG-1"]
 
 
 def test_http_failure_without_cached_issue_data_does_not_mark_snapshot_stale(monkeypatch, tmp_path: Path) -> None:
