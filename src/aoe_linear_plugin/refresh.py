@@ -137,6 +137,30 @@ def _hints_name_issue(hints: Iterable[str]) -> bool:
     return any(identifiers_in_text(hint) for hint in hints)
 
 
+def _cached_for_credential(credential: str | None) -> tuple[dict[str, Any], float, bool]:
+    """Return cached snapshot, backoff, and whether the credential switched."""
+    if "credential" in _state and _state["credential"] != credential:
+        # The worker switched identities (for example a CLI re-login): old cached data
+        # and backoff belong to another credential and must not be reused.
+        return {"sessions": [], "auth": {"present": False}}, 0.0, True
+    return _state["snapshot"], _state["backoff_until"], False
+
+
+def _store_snapshot(
+    output: dict[str, Any],
+    credential: str | None,
+    *,
+    credential_changed: bool,
+    rate_limit: dict[str, Any] | None,
+) -> None:
+    if rate_limit:
+        _state["backoff_until"] = time.monotonic() + (rate_limit.get("retry_after") or 60.0)
+    elif credential_changed:
+        _state["backoff_until"] = 0.0
+    _state["snapshot"] = output
+    _state["credential"] = credential
+
+
 def build_snapshot(
     sessions: list[dict[str, Any]],
     *,
@@ -149,16 +173,10 @@ def build_snapshot(
     token = resolve_token(os.environ if env is None else env)
     credential = None if token is None else token_fingerprint(token)
     with _lock:
-        cached_snapshot = _state["snapshot"]
-        if "credential" in _state and _state["credential"] != credential:
-            # The worker switched identities (for example a CLI re-login): old cached data
-            # and backoff belong to another credential and must not be reused.
-            cached_snapshot = {"sessions": [], "auth": {"present": False}}
-            _state["backoff_until"] = 0.0
-        _state["credential"] = credential
+        cached_snapshot, backoff_until, credential_changed = _cached_for_credential(credential)
         # The cooldown is shared with suggestion polling for this credential, so a limit
         # either surface hit pauses both without blocking a different credential.
-        if time.monotonic() < _state["backoff_until"] or rate_limit_cooldown(token) > 0:
+        if time.monotonic() < backoff_until or rate_limit_cooldown(token) > 0:
             return _stale_snapshot(
                 cached_snapshot, sessions, ignore_submodules=ignore_submodules, credential=credential
             )
@@ -174,8 +192,6 @@ def build_snapshot(
         targets = sorted({(item["path"], item["branch"]) for checkouts in checkout_map.values() for item in checkouts})
         with LinearClient(token, transport=transport) as client:
             branch_issues, branch_errors, rate_limit = _fetch_branches(client, token, targets, hints)
-        if rate_limit:
-            _state["backoff_until"] = time.monotonic() + (rate_limit.get("retry_after") or 60.0)
         current: dict[tuple[str, str], list[dict[str, Any]]] = {}
         errors: dict[tuple[str, str], dict[str, Any]] = {}
         stale_keys: set[tuple[str, str]] = set()
@@ -198,7 +214,12 @@ def build_snapshot(
         output = _assemble_snapshot(sessions, checkout_map, fetched, credential=credential)
         if rate_limit:
             output["rate_limited"] = True
-        _state["snapshot"] = output
+        _store_snapshot(
+            output,
+            credential,
+            credential_changed=credential_changed,
+            rate_limit=rate_limit,
+        )
         return output
 
 

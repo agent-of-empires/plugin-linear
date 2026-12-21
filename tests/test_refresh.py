@@ -450,6 +450,45 @@ def test_credential_change_does_not_reuse_cached_issues_on_auth_failure(monkeypa
     assert snapshot["sessions"][0]["repos"][0]["error"]["kind"] == "auth"
 
 
+def test_rate_limited_credential_switch_does_not_promote_old_snapshot(monkeypatch, tmp_path: Path) -> None:
+    _checkout(tmp_path, "ENG-1")
+    previous = {
+        "sessions": [
+            {
+                "session_id": "s1",
+                "issues": [{"id": "i1", "identifier": "ENG-1"}],
+                "repos": [{"path": str(tmp_path), "branch": "ENG-1", "issues": [{"id": "i1", "identifier": "ENG-1"}]}],
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        refresh,
+        "_state",
+        {"snapshot": previous, "backoff_until": 0.0, "credential": token_fingerprint("old-token")},
+    )
+    client.note_rate_limit(30, token="new-token")
+
+    first = refresh.build_snapshot(
+        [{"id": "s1", "project_path": str(tmp_path)}],
+        env={"LINEAR_API_KEY": "new-token"},
+        transport=httpx.MockTransport(lambda _: httpx.Response(500)),
+    )
+    assert first["rate_limited"] is True
+    assert first["sessions"][0]["issues"] == []
+
+    monkeypatch.setattr(client, "_cooldown", {})
+    second = refresh.build_snapshot(
+        [{"id": "s1", "project_path": str(tmp_path)}],
+        env={"LINEAR_API_KEY": "new-token"},
+        transport=httpx.MockTransport(lambda _: httpx.Response(401)),
+    )
+
+    assert second["credential"] == token_fingerprint("new-token")
+    assert second["sessions"][0]["issues"] == []
+    assert second["sessions"][0].get("stale") is None
+    assert second["sessions"][0]["repos"][0]["error"]["kind"] == "auth"
+
+
 def test_credential_change_ignores_previous_rate_limit_backoff(monkeypatch, tmp_path: Path) -> None:
     _checkout(tmp_path, "ENG-1")
     monkeypatch.setattr(
