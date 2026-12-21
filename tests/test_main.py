@@ -40,6 +40,14 @@ def _worker_environment(tmp_path: Path) -> dict[str, str]:
     # The child is a fresh interpreter, so the fixture's patched default path does not
     # reach it; an absent override keeps it off the developer's real ~/.config key too.
     environment["LINEAR_API_KEY_FILE"] = str(tmp_path / "absent-api-key")
+    # The child does not inherit the autouse test fixture, so put a failing `linear`
+    # stub first on PATH and keep any real installed CLI out of reach.
+    bin_dir = tmp_path / "test-bin"
+    bin_dir.mkdir(exist_ok=True)
+    stub = bin_dir / "linear"
+    stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    environment["PATH"] = f"{bin_dir}{os.pathsep}{environment.get('PATH', '')}"
     return environment
 
 

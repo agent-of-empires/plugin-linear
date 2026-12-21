@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,15 @@ def _no_credentials(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(
         "aoe_linear_plugin.auth.DEFAULT_KEY_FILE",
         str(tmp_path_factory.getbasetemp() / "no-token-file"),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_linear_cli(monkeypatch):
+    """Never invoke the developer's installed `linear` CLI; CLI behaviour has dedicated coverage."""
+    monkeypatch.setattr(
+        "aoe_linear_plugin.auth.run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 1, stdout=b"", stderr=b""),
     )
 
 

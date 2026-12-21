@@ -3,23 +3,28 @@
 A token is found once per refresh, in a fixed order:
 
 1. ``LINEAR_API_KEY`` / ``LINEAR_TOKEN`` in the environment.
-2. A token file: ``LINEAR_API_KEY_FILE`` when set, else ``~/.config/linear/api_key``.
+2. The installed Linear CLI's ``Authorization`` header: ``linear auth token
+   --header``, run non-interactively with a timeout. Its value works for both a
+   personal API key and a Bearer OAuth token. A missing, blank, failing, or
+   timed-out CLI falls through to the file.
+3. A token file: ``LINEAR_API_KEY_FILE`` when set, else ``~/.config/linear/api_key``.
 
-The file is not a convenience. AoE fixes the daemon's environment when the
-daemon starts and hands that copy to every plugin worker, so a worker inherits
-the environment of whatever shell launched AoE, once. When that shell is an SSH
-session, a platform credential store that needs interaction cannot be read at
-all: on macOS ``security find-generic-password -w`` fails with
+The CLI and file are not conveniences. AoE fixes the daemon's environment when
+the daemon starts and hands that copy to every plugin worker, so a worker
+inherits the environment of whatever shell launched AoE, once. When that shell
+is an SSH session, a platform credential store that needs interaction cannot be
+read at all: on macOS ``security find-generic-password -w`` fails with
 ``errSecInteractionNotAllowed`` and prints nothing, so the daemon starts with
 no token and every worker after it inherits the absence, with no way to correct
-it short of restarting the daemon. Reading a file the user owns is the same
-answer ``gh auth token`` gives from ``~/.config/gh/hosts.yml``, and it is read
-on every refresh, so a rejected file-backed key can be replaced without a
-restart. A key taken from the environment cannot be: the daemon fixes its
-environment when it starts.
+it short of restarting the daemon. Asking the Linear CLI and reading a file the
+user owns are the same answer ``gh auth token`` gives from
+``~/.config/gh/hosts.yml``, and both are read on every refresh, so a rejected
+key can be replaced or re-authenticated without a restart. A key taken from the
+environment cannot be: the daemon fixes its environment when it starts.
 
-The plugin still never writes, caches, or logs a token: the file is read and the
-result is held only for the request that needed it.
+The plugin still never writes, caches, or logs a token: the CLI output is only
+parsed, the file is read, and the result is held only for the request that
+needed it.
 """
 
 from __future__ import annotations
@@ -27,10 +32,12 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
+from subprocess import DEVNULL, CompletedProcess, TimeoutExpired, run
 
 TOKEN_ENV_VARS = ("LINEAR_API_KEY", "LINEAR_TOKEN")
 KEY_FILE_ENV_VAR = "LINEAR_API_KEY_FILE"
 DEFAULT_KEY_FILE = "~/.config/linear/api_key"
+CLI_TIMEOUT_SECONDS = 5.0
 # A token is a single short line, so the head of the file is enough to find it
 # and a mistake such as a binary blob at that path stays cheap to read.
 _MAX_HEAD_BYTES = 4096
@@ -86,13 +93,57 @@ def _read_token_file(path: Path) -> str | None:
     return None
 
 
+def _run_linear_cli() -> CompletedProcess[bytes]:
+    """Run ``linear auth token --header`` without a terminal so it cannot prompt."""
+    return run(
+        ["linear", "auth", "token", "--header"],
+        stdin=DEVNULL,
+        capture_output=True,
+        timeout=CLI_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
+def _linear_cli_token() -> str | None:
+    """Return the installed Linear CLI's token, or None when it is unavailable.
+
+    The CLI prints an ``Authorization: <value>`` header for both personal API
+    keys and OAuth access tokens; the value is what the client sends. A missing
+    binary, timeout, non-zero exit, undecodable output, or malformed output all
+    count as no token so resolution can fall through to the file. Output is
+    parsed only, never logged.
+    """
+    try:
+        result = _run_linear_cli()
+    except (OSError, TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        output = result.stdout.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    for line in output.splitlines():
+        cleaned = _clean(line)
+        if cleaned is None:
+            continue
+        name, separator, value = cleaned.partition(":")
+        if separator and name.strip().lower() == "authorization":
+            return _clean(value)
+        return None
+    return None
+
+
 def resolve_token(env: Mapping[str, str] | None = None) -> str | None:
-    """Return a personal API key; LINEAR_TOKEN is an alias, not an OAuth token."""
+    """Return the Linear token; LINEAR_TOKEN is an alternate env var name."""
     source = os.environ if env is None else env
     for key in TOKEN_ENV_VARS:
         token = _clean(source.get(key))
         if token is not None:
             return token
+    token = _linear_cli_token()
+    if token is not None:
+        return token
     try:
         path = token_file(source)
     except RuntimeError:
