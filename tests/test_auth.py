@@ -3,8 +3,13 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import httpx
+import pytest
+
 from aoe_linear_plugin import auth
 from aoe_linear_plugin.auth import CLI_TIMEOUT_SECONDS, resolve_token, token_file
+from aoe_linear_plugin.client import LinearClient
+from aoe_linear_plugin.errors import LinearAuthError
 
 
 def _key_file(tmp_path: Path, content: str) -> Path:
@@ -105,6 +110,18 @@ def test_undecodable_cli_output_falls_back_to_the_file(monkeypatch, tmp_path: Pa
 def test_non_ascii_cli_token_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
     path = _key_file(tmp_path, "file-token\n")
     _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout="Authorization: cli-töken\n".encode()))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
+def test_a_rejected_cli_token_falls_back_to_the_file_on_the_next_resolve(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout=b"Authorization: cli-token\n"))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "cli-token"
+    with (
+        LinearClient("cli-token", transport=httpx.MockTransport(lambda _: httpx.Response(401))) as client,
+        pytest.raises(LinearAuthError),
+    ):
+        client.execute("query { viewer { id } }")
     assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
 
 

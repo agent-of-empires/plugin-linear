@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from aoe_linear_plugin.auth import resolve_token
+from aoe_linear_plugin.auth import resolve_token, token_fingerprint
 from aoe_linear_plugin.client import LinearClient, rate_limit_cooldown
 from aoe_linear_plugin.discovery import commit_messages, discover_checkouts, pull_request_hints
 from aoe_linear_plugin.errors import LinearError
@@ -57,6 +57,7 @@ def _fetch_branch(
 
 def _fetch_branches(
     client: LinearClient,
+    token: str,
     targets: list[tuple[str, str]],
     hints: dict[tuple[str, str], list[str]],
 ) -> tuple[
@@ -76,7 +77,7 @@ def _fetch_branches(
         if group in fetched:
             issues, error = fetched[group]
         elif stop_error is None:
-            remaining = rate_limit_cooldown()
+            remaining = rate_limit_cooldown(token)
             if remaining > 0:
                 # Suggestion polling shares this credential and hit the limit while this run was
                 # already paging, so the remaining checkouts must not spend rejected requests.
@@ -146,10 +147,21 @@ def build_snapshot(
 ) -> dict[str, Any]:
     """Fetch each checkout's branch once per distinct hint set and keep last-good issue data."""
     token = resolve_token(os.environ if env is None else env)
+    credential = None if token is None else token_fingerprint(token)
     with _lock:
-        # The cooldown is shared with suggestion polling, so a limit either surface hit pauses both.
-        if time.monotonic() < _state["backoff_until"] or rate_limit_cooldown() > 0:
-            return _stale_snapshot(_state["snapshot"], sessions, ignore_submodules=ignore_submodules)
+        cached_snapshot = _state["snapshot"]
+        if "credential" in _state and _state["credential"] != credential:
+            # The worker switched identities (for example a CLI re-login): old cached data
+            # and backoff belong to another credential and must not be reused.
+            cached_snapshot = {"sessions": [], "auth": {"present": False}}
+            _state["backoff_until"] = 0.0
+        _state["credential"] = credential
+        # The cooldown is shared with suggestion polling for this credential, so a limit
+        # either surface hit pauses both without blocking a different credential.
+        if time.monotonic() < _state["backoff_until"] or rate_limit_cooldown(token) > 0:
+            return _stale_snapshot(
+                cached_snapshot, sessions, ignore_submodules=ignore_submodules, credential=credential
+            )
         checkout_map = {
             session.get("id"): discover_checkouts(session, ignore_submodules=ignore_submodules) for session in sessions
         }
@@ -161,7 +173,7 @@ def build_snapshot(
             return _auth_snapshot(sessions, checkout_map, hints)
         targets = sorted({(item["path"], item["branch"]) for checkouts in checkout_map.values() for item in checkouts})
         with LinearClient(token, transport=transport) as client:
-            branch_issues, branch_errors, rate_limit = _fetch_branches(client, targets, hints)
+            branch_issues, branch_errors, rate_limit = _fetch_branches(client, token, targets, hints)
         if rate_limit:
             _state["backoff_until"] = time.monotonic() + (rate_limit.get("retry_after") or 60.0)
         current: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -172,7 +184,7 @@ def build_snapshot(
             issues = branch_issues[key]
             error = branch_errors.get(key)
             if error:
-                previous = _previous_repo(_state["snapshot"], path, branch)
+                previous = _previous_repo(cached_snapshot, path, branch)
                 cached = (previous or {}).get("issues", [])
                 if cached:
                     issues = cached
@@ -183,7 +195,7 @@ def build_snapshot(
             if error and _repo_linked(branch, issues, hints.get(key, [])):
                 errors[key] = error
         fetched = _Fetched(current=current, errors=errors, stale_keys=stale_keys, hints=hints)
-        output = _assemble_snapshot(sessions, checkout_map, fetched)
+        output = _assemble_snapshot(sessions, checkout_map, fetched, credential=credential)
         if rate_limit:
             output["rate_limited"] = True
         _state["snapshot"] = output
@@ -252,6 +264,8 @@ def _assemble_snapshot(
     sessions: list[dict[str, Any]],
     checkout_map: dict[Any, list[dict[str, str]]],
     fetched: _Fetched,
+    *,
+    credential: str | None = None,
 ) -> dict[str, Any]:
     output = []
     for session in sessions:
@@ -279,7 +293,7 @@ def _assemble_snapshot(
         if session_keys & fetched.stale_keys:
             entry["stale"] = True
         output.append(entry)
-    return {"sessions": output, "auth": {"present": True}}
+    return {"sessions": output, "auth": {"present": True}, "credential": credential}
 
 
 def _previous_repo(snapshot: dict[str, Any], path: str, branch: str) -> dict[str, Any] | None:
@@ -295,6 +309,7 @@ def _stale_snapshot(
     sessions: list[dict[str, Any]],
     *,
     ignore_submodules: bool = True,
+    credential: str | None = None,
 ) -> dict[str, Any]:
     old = {item.get("session_id"): item for item in cached.get("sessions", [])}
     results = []
@@ -328,4 +343,9 @@ def _stale_snapshot(
                 _unavailable_repos(checkouts, {"kind": "rate_limited", "hint": RATE_HINT}, hints),
             )
         results.append(stale)
-    return {"sessions": results, "auth": cached.get("auth", {"present": True}), "rate_limited": True}
+    return {
+        "sessions": results,
+        "auth": cached.get("auth", {"present": True}),
+        "credential": credential if credential is not None else cached.get("credential"),
+        "rate_limited": True,
+    }

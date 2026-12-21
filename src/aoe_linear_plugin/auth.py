@@ -9,6 +9,9 @@ A token is found once per refresh, in a fixed order:
    timed-out CLI falls through to the file.
 3. A token file: ``LINEAR_API_KEY_FILE`` when set, else ``~/.config/linear/api_key``.
 
+A credential Linear rejects (401/403) is remembered in memory and skipped by
+later resolves when a lower-priority source is available.
+
 The CLI and file are not conveniences. AoE fixes the daemon's environment when
 the daemon starts and hands that copy to every plugin worker, so a worker
 inherits the environment of whatever shell launched AoE, once. When that shell
@@ -29,7 +32,9 @@ needed it.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from subprocess import DEVNULL, CompletedProcess, TimeoutExpired, run
@@ -38,6 +43,28 @@ TOKEN_ENV_VARS = ("LINEAR_API_KEY", "LINEAR_TOKEN")
 KEY_FILE_ENV_VAR = "LINEAR_API_KEY_FILE"
 DEFAULT_KEY_FILE = "~/.config/linear/api_key"
 CLI_TIMEOUT_SECONDS = 5.0
+
+_rejected_lock = threading.Lock()
+_rejected_tokens: set[str] = set()
+
+
+def token_fingerprint(token: str) -> str:
+    """Return a stable, non-secret identifier for a credential."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def note_auth_rejected(token: str) -> None:
+    """Remember that Linear rejected a credential so later resolves can try the next source."""
+    with _rejected_lock:
+        _rejected_tokens.add(token_fingerprint(token))
+
+
+def _is_rejected(token: str) -> bool:
+    fingerprint = token_fingerprint(token)
+    with _rejected_lock:
+        return fingerprint in _rejected_tokens
+
+
 # A token is a single short line, so the head of the file is enough to find it
 # and a mistake such as a binary blob at that path stays cheap to read.
 _MAX_HEAD_BYTES = 4096
@@ -143,17 +170,33 @@ def _linear_cli_token() -> str | None:
 
 
 def resolve_token(env: Mapping[str, str] | None = None) -> str | None:
-    """Return the Linear token; LINEAR_TOKEN is an alternate env var name."""
+    """Return the Linear token; LINEAR_TOKEN is an alternate env var name.
+
+    A credential that Linear rejected in this worker is skipped when a later
+    source can supply a usable token, so a file-backed operator recovers after
+    one failed refresh without restarting. When no alternative remains, the
+    first candidate is returned so the caller still reports the rejection.
+    """
     source = os.environ if env is None else env
+    rejected: list[str] = []
     for key in TOKEN_ENV_VARS:
         token = _clean(source.get(key))
-        if token is not None:
+        if token is None:
+            continue
+        if not _is_rejected(token):
             return token
+        rejected.append(token)
     token = _linear_cli_token()
     if token is not None:
-        return token
+        if not _is_rejected(token):
+            return token
+        rejected.append(token)
     try:
-        path = token_file(source)
+        file_token = _read_token_file(token_file(source))
     except RuntimeError:
-        return None
-    return _read_token_file(path)
+        file_token = None
+    if file_token is not None:
+        if not _is_rejected(file_token):
+            return file_token
+        rejected.append(file_token)
+    return rejected[0] if rejected else None

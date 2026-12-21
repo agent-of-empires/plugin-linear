@@ -394,6 +394,80 @@ def test_snapshot_matching_current_session_coverage_is_published(monkeypatch) ->
     assert runtime.suggestion_refresh_due is False
 
 
+def test_suggestion_result_from_another_credential_is_not_published(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}],
+        "credential": "credential-a",
+    }
+    monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1"}])
+    monkeypatch.setattr(runtime, "_host_sessions_changed", lambda _discovered: False)
+
+    def discover(_settings, **kwargs):
+        kwargs["credential_out"].append("credential-b")
+        return [{"id": "other-viewer-issue"}]
+
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", discover)
+    published: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+
+    runtime._start_suggestion_refresh()
+    runtime.handle(runtime.inbox.get(timeout=5))
+    runtime._flush_suggestions()
+
+    assert published == []
+    assert runtime.refresh_due is True
+    assert runtime.suggestion_refresh_due is True
+
+
+def test_suggestion_result_for_the_snapshot_credential_is_published(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}],
+        "credential": "credential-a",
+    }
+    monkeypatch.setattr(runtime, "_suggestion_enabled", lambda: True)
+    monkeypatch.setattr(runtime, "sessions", lambda: [{"id": "s1"}])
+    monkeypatch.setattr(runtime, "_host_sessions_changed", lambda _discovered: False)
+
+    def discover(_settings, **kwargs):
+        kwargs["credential_out"].append("credential-a")
+        return [{"id": "current-viewer-issue"}]
+
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", discover)
+    published: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(runtime, "_publish_suggestion_items", published.append)
+
+    runtime._start_suggestion_refresh()
+    runtime.handle(runtime.inbox.get(timeout=5))
+    runtime._flush_suggestions()
+
+    assert published == [[{"id": "current-viewer-issue"}]]
+
+
+def test_credential_change_during_refresh_marks_the_queue_for_republish(monkeypatch) -> None:
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.snapshot = {
+        "sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}],
+        "auth": {"present": True},
+        "credential": "credential-a",
+    }
+    monkeypatch.setattr(
+        worker.refresh_data,
+        "build_snapshot",
+        lambda *_args, **_kwargs: {
+            "sessions": [{"session_id": "s1", "issues": [{"identifier": "ENG-1"}]}],
+            "auth": {"present": True},
+            "credential": "credential-b",
+        },
+    )
+
+    runtime.refresh([{"id": "s1"}])
+
+    assert runtime.suggestion_refresh_due is True
+
+
 def test_session_change_after_publication_marks_the_queue_for_republish(monkeypatch) -> None:
     """A published queue built for other sessions must not survive a session list change."""
     runtime = Runtime(stdout=io.StringIO())

@@ -11,8 +11,8 @@ from aoe_linear_plugin import client
 
 @pytest.fixture(autouse=True)
 def _reset_rate_limit_cooldown(monkeypatch):
-    """The Linear cooldown is process-wide; one test's rate limit must not leak into the next."""
-    monkeypatch.setitem(client._cooldown, "until", 0.0)
+    """One test's credential-scoped cooldown must not leak into the next."""
+    monkeypatch.setattr(client, "_cooldown", {})
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +31,7 @@ def _no_credentials(monkeypatch, tmp_path_factory):
         "aoe_linear_plugin.auth.DEFAULT_KEY_FILE",
         str(tmp_path_factory.getbasetemp() / "no-token-file"),
     )
+    monkeypatch.setattr("aoe_linear_plugin.auth._rejected_tokens", set())
 
 
 @pytest.fixture(autouse=True)
