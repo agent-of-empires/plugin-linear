@@ -104,6 +104,22 @@ def _run_linear_cli() -> CompletedProcess[bytes]:
     )
 
 
+def _parse_authorization_header(output: str) -> str | None:
+    """Extract a printable ASCII Authorization value, or None when malformed."""
+    for line in output.splitlines():
+        cleaned = _clean(line)
+        if cleaned is None:
+            continue
+        name, separator, value = cleaned.partition(":")
+        if not separator or name.strip().lower() != "authorization":
+            return None
+        token = _clean(value)
+        if token is None or not token.isascii() or not token.isprintable():
+            return None
+        return token
+    return None
+
+
 def _linear_cli_token() -> str | None:
     """Return the installed Linear CLI's token, or None when it is unavailable.
 
@@ -123,15 +139,7 @@ def _linear_cli_token() -> str | None:
         output = result.stdout.decode("utf-8-sig")
     except UnicodeDecodeError:
         return None
-    for line in output.splitlines():
-        cleaned = _clean(line)
-        if cleaned is None:
-            continue
-        name, separator, value = cleaned.partition(":")
-        if separator and name.strip().lower() == "authorization":
-            return _clean(value)
-        return None
-    return None
+    return _parse_authorization_header(output)
 
 
 def resolve_token(env: Mapping[str, str] | None = None) -> str | None:

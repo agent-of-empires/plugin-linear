@@ -102,6 +102,12 @@ def test_undecodable_cli_output_falls_back_to_the_file(monkeypatch, tmp_path: Pa
     assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
 
 
+def test_non_ascii_cli_token_falls_back_to_the_file(monkeypatch, tmp_path: Path) -> None:
+    path = _key_file(tmp_path, "file-token\n")
+    _stub_cli(monkeypatch, lambda *_a, **_k: _completed(stdout="Authorization: cli-töken\n".encode()))
+    assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
+
+
 def test_token_file_is_read_when_the_environment_has_none(tmp_path: Path) -> None:
     path = _key_file(tmp_path, "file-token\n")
     assert resolve_token({"LINEAR_API_KEY_FILE": str(path)}) == "file-token"
