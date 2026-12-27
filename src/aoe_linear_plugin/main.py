@@ -250,7 +250,8 @@ class Runtime:
     def _publish_suggestion_items(self, items: list[dict[str, Any]]) -> None:
         try:
             self._publish_suggestions(items)
-            self.published_coverage = self._coverage()
+            # A switched-off source publishes an empty queue, which no session change can make stale.
+            self.published_coverage = None if self.suggestion_source_enabled is False else self._coverage()
             self.discarded_coverage = None
         except (LinearError, ValueError, TypeError) as exc:
             self._suggestion_error(str(exc))
@@ -280,8 +281,6 @@ class Runtime:
             self.suggestion_source_enabled = enabled
             if not enabled:
                 self._publish_suggestion_items([])
-                # The empty queue covers no session, so no later change can make it stale.
-                self.published_coverage = None
                 return
             if self.suggestion_rebuild_pending:
                 # Rebuild first: while the source was off nothing validated these checkouts, so

@@ -711,6 +711,36 @@ def test_session_change_with_polling_and_source_off_waits_for_the_source(monkeyp
     assert discoveries == [{"ENG-2"}]
 
 
+def test_failed_clear_is_retried_when_the_sessions_change(monkeypatch) -> None:
+    """The host may still hold the old queue, so its coverage has to outlive a rejected clear."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.published_coverage = frozenset({"ENG-1"})
+    clears: list[list[object]] = []
+
+    def call_host(method, params):
+        if method == "suggestions.sources":
+            return {"sources": [{"criterion": "assigned_up_next", "enabled": False}]}
+        clears.append(params["items"])
+        return {"ok": len(clears) > 1}
+
+    def session_changed(identifier: str) -> None:
+        snapshot = {"sessions": [{"session_id": "s1", "issues": [{"identifier": identifier}]}]}
+        monkeypatch.setattr(worker.refresh_data, "build_snapshot", lambda *_args, **_kwargs: snapshot)
+        runtime.refresh([{"id": "s1"}])
+        if runtime.suggestion_refresh_due:
+            runtime._start_suggestion_refresh()
+
+    monkeypatch.setattr(runtime, "call_host", call_host)
+    runtime._start_suggestion_refresh()
+    assert clears == [[]]
+
+    session_changed("ENG-2")
+    assert clears == [[], []]
+
+    session_changed("ENG-3")  # that clear landed, so there is nothing left to retry
+    assert clears == [[], []]
+
+
 def test_reenabling_the_source_rebuilds_coverage_before_discovering(monkeypatch) -> None:
     """A source that was off never validated branches, so the first enabled run cannot publish."""
     runtime = Runtime(stdout=io.StringIO())
