@@ -280,6 +280,8 @@ class Runtime:
             self.suggestion_source_enabled = enabled
             if not enabled:
                 self._publish_suggestion_items([])
+                # The empty queue covers no session, so no later change can make it stale.
+                self.published_coverage = None
                 return
             if self.suggestion_rebuild_pending:
                 # Rebuild first: while the source was off nothing validated these checkouts, so
