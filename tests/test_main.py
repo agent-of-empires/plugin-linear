@@ -663,6 +663,47 @@ def test_disabled_source_does_not_probe_checkout_branches(monkeypatch) -> None:
     assert runtime._sessions_changed() is False
 
 
+def test_session_change_with_polling_and_source_off_waits_for_the_source(monkeypatch) -> None:
+    """With both off nothing asks Linear; turning the source on rebuilds the snapshot once."""
+    runtime = Runtime(stdout=io.StringIO())
+    runtime.interval = 0
+    enabled = False
+    sessions = [{"id": "s1"}]
+    builds: list[list[str]] = []
+
+    def call_host(method, _params):
+        if method == "suggestions.sources":
+            return {"sources": [{"criterion": "assigned_up_next", "enabled": enabled}]}
+        return {"sessions": sessions} if method == "sessions.list" else {"ok": True}
+
+    def build_snapshot(active, **_kwargs):
+        builds.append([session["id"] for session in active])
+        issues = [{"identifier": f"ENG-{len(active)}"}]
+        return {"sessions": [{"session_id": session["id"], "repos": [], "issues": issues} for session in active]}
+
+    def suggestions_requested() -> None:
+        runtime.handle({"method": "suggestions.refresh"})
+        while runtime._work_pending() or runtime.suggestions_in_flight:
+            if not runtime._work_pending():
+                runtime.handle(runtime.inbox.get(timeout=5))
+            runtime._run_due_work()
+
+    monkeypatch.setattr(runtime, "call_host", call_host)
+    monkeypatch.setattr(runtime, "_checkout_branches", lambda active: {item["id"]: frozenset() for item in active})
+    monkeypatch.setattr(worker.refresh_data, "build_snapshot", build_snapshot)
+    monkeypatch.setattr(worker.suggestion_data, "build_suggestions", lambda *_args, **_kwargs: [])
+    suggestions_requested()
+    assert builds == [["s1"]]  # the refresh at startup
+
+    sessions.append({"id": "s2"})
+    suggestions_requested()
+    assert builds == [["s1"]]
+
+    enabled = True
+    suggestions_requested()
+    assert builds == [["s1"], ["s1", "s2"]]
+
+
 def test_reenabling_the_source_rebuilds_coverage_before_discovering(monkeypatch) -> None:
     """A source that was off never validated branches, so the first enabled run cannot publish."""
     runtime = Runtime(stdout=io.StringIO())
