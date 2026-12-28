@@ -250,7 +250,8 @@ class Runtime:
     def _publish_suggestion_items(self, items: list[dict[str, Any]]) -> None:
         try:
             self._publish_suggestions(items)
-            self.published_coverage = self._coverage()
+            # A switched-off source publishes an empty queue, which no session change can make stale.
+            self.published_coverage = None if self.suggestion_source_enabled is False else self._coverage()
             self.discarded_coverage = None
         except (LinearError, ValueError, TypeError) as exc:
             self._suggestion_error(str(exc))
@@ -574,8 +575,10 @@ class Runtime:
         covers a different issue, which would both hide the old one and suggest the new one. Ids
         are therefore compared together with the branches the snapshot's coverage came from. An
         unanswered host request is not evidence of a change and leaves coverage in place, and a
-        switched-off source skips the branch probe so it cannot become polling by another name.
+        switched-off source skips the check so it cannot become polling by another name.
         """
+        if self.suggestion_source_enabled is False:
+            return False
         active = self.sessions()
         if active is None:
             return False
@@ -583,8 +586,6 @@ class Runtime:
         known = {session.get("session_id") for session in self.snapshot.get("sessions", [])}
         if current != known:
             return True
-        if self.suggestion_source_enabled is False:
-            return False
         return self._checkout_branches(active) != self._snapshot_checkout_branches()
 
     def _work_pending(self) -> bool:
