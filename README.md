@@ -95,7 +95,20 @@ On 2026-10-18, the status handler and real NDJSON worker both passed four authen
 
 Anonymized real GraphQL replies are recorded in [`tests/fixtures/linear_live.json`](tests/fixtures/linear_live.json) and used by the offline client, resolver, refresh, and attachment-rendering regressions. String content and identities are redacted, and cycle numbers are replaced with a synthetic value; response envelopes, nulls, and workflow types are retained. Boundary tests still use synthetic inputs. No live-network test or credential is needed to run the suite.
 
-Releases are automated with release-please: a merge to `main` refreshes one release PR that bumps `__version__` and the manifest version and writes `CHANGELOG.md`, and merging it creates the `vX.Y.Z` tag and GitHub Release that `release.yml` attaches a checked source archive to, called as a reusable workflow so publishing needs no personal access token. That PR is opened with the workflow token, so GitHub creates its `pull_request` runs in an approval-required state: a maintainer with write access must select **Approve workflows to run** in the merge box so the required checks run before it can merge. `0.1.1` was cut by hand before adoption, so publish it with `gh workflow run release.yml -f tag=v0.1.1` once this lands: dispatched from `main`, the run checks out the current `main` when the tag does not exist yet and creates the tag there, while a dispatch on any other branch fails rather than tagging unmerged code. The featured-index pin flow remains separate follow-up work: the canonical `aoe plugin hash` pin proposal. Do not publish a release or change AoE's trust root as part of a code-review update. A host secret-setting type, aliased multi-branch GraphQL batching, and authenticated dashboard screenshots also remain follow-ups.
+## Release
+
+Release Please opens a PR with the next version and changelog. If GitHub
+requests approval to run the bot's checks, select **Approve workflows to run**
+on the latest commit. Review the release PR and merge after CI passes.
+
+The merge tags the release commit and creates a draft. GitHub Actions checks
+that exact commit and uploads the source archive and SHA-256 before making
+it public. Retry an unpublished draft with
+`gh workflow run release.yml --ref main -f tag=vX.Y.Z`. Do not move release tags
+or use this workflow to change an already published release.
+
+If GitHub refuses to publish an older draft after workflow files changed on
+`main`, leave it unpublished and ask a maintainer to review the pinned release.
 
 ## License
 
