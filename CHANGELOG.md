@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.7.0](https://github.com/agent-of-empires/plugin-linear/compare/v0.6.0...v0.7.0) (2026-12-30)
+
+
+### Features
+
+* **auth:** resolve the Linear token from the Linear CLI ([#67](https://github.com/agent-of-empires/plugin-linear/issues/67)) ([071a7e0](https://github.com/agent-of-empires/plugin-linear/commit/071a7e0f0f8ee4cea00c0f16ba3b3a14cf0b91f2))
+
+
+### Bug Fixes
+
+* **hooks:** allow Git merge and autosquash messages ([#75](https://github.com/agent-of-empires/plugin-linear/issues/75)) ([cf69a64](https://github.com/agent-of-empires/plugin-linear/commit/cf69a6460a556ce6e2402128207c931ff8e19817))
+* **release:** preserve the verified tag when publishing ([#76](https://github.com/agent-of-empires/plugin-linear/issues/76)) ([06bf5ae](https://github.com/agent-of-empires/plugin-linear/commit/06bf5aeb70529a14bad6fb82e6a2962195d8ad91))
+* **suggestions:** page Linear once when suggestions are switched on again ([#71](https://github.com/agent-of-empires/plugin-linear/issues/71)) ([992408c](https://github.com/agent-of-empires/plugin-linear/commit/992408c8154896655f2591e24b400617d20a4a5a))
+* **suggestions:** send no Linear requests while polling and suggestions are off ([#70](https://github.com/agent-of-empires/plugin-linear/issues/70)) ([aca0f83](https://github.com/agent-of-empires/plugin-linear/commit/aca0f8393501eba7b0fad1943983baf52c177a5c))
+
 ## [0.6.0](https://github.com/agent-of-empires/plugin-linear/compare/v0.5.3...v0.6.0) (2026-12-12)
 
 
